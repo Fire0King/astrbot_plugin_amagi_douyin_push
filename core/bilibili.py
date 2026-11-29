@@ -1,13 +1,19 @@
 """
-B 站数据适配层 —— 通过 amagi 桥接获取 B 站数据, 并统一成插件内部结构。
+B 站数据适配层 —— 获取 B 站数据并统一成插件内部结构。
 
-走的是 amagi 的旧式路由(与本插件的抖音调用风格一致):
-  GET /api/bilibili/fetch_user_dynamic      (methodType=userDynamicList, host_mid=<uid>)
-  GET /api/bilibili/fetch_user_live_status  (methodType=userLiveStatus,  host_mid=<uid>)
-  GET /api/bilibili/fetch_user_profile      (methodType=userCard,       host_mid=<uid>)
+数据来源优先级:
+  1. **直连 B 站接口**(带插件里配置/借用的 B 站 Cookie) —— 默认路径;
+  2. amagi 桥接(`/api/bilibili/*`) —— 直连不可用时兜底。
 
-amagi 的响应是两层信封, 这里统一拆到「B 站原始对象」:
-  { "success": true, "data": { "code": 0, "message": "0", "data": <B站原始响应> } }
+为什么改成直连优先:
+  amagi 的 B 站动态请求在本环境会被 B 站风控返回 `-352`
+  (同一份 cookie 直连一律 `code=0`, 见 CHANGELOG v1.4.8),
+  表现为"检查B站投稿失败"每几分钟一次、几乎一半轮询都失败。
+
+直连的三个接口(与 amagi 的旧路由语义一致):
+  动态列表  GET https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/space
+  直播状态  GET https://api.live.bilibili.com/room/v1/Room/getRoomInfoOld
+  用户名片  GET https://api.bilibili.com/x/web-interface/card
 
 只推送「投稿视频」这一种动态(DYNAMIC_TYPE_AV / MAJOR_TYPE_ARCHIVE) + 直播上下播,
 与抖音部分的语义保持一致; 图文/转发/专栏动态默认忽略(需要时可在此扩展)。
@@ -17,6 +23,15 @@ import re
 from typing import Any, Dict, List, Optional
 
 from astrbot.api import logger
+
+# 直连用的默认请求头(B 站对 UA/Referer/Origin 敏感)
+BILI_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
+)
+BILI_DYNAMIC_URL = "https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/space"
+BILI_LIVE_URL = "https://api.live.bilibili.com/room/v1/Room/getRoomInfoOld"
+BILI_CARD_URL = "https://api.bilibili.com/x/web-interface/card"
 
 # ============================================================================
 # 直播状态语义 (集中在此处, 便于真机实测后校准)
@@ -177,15 +192,82 @@ def extract_video(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 # 请求封装
 # ============================================================================
 
+async def _http_json(url: str, params: Dict[str, Any], cookie: str, referer: str) -> Optional[dict]:
+    """直连 B 站 GET 接口, 返回 B 站响应的 `data` 段(失败返回 None)。
+
+    单独抽出来是为了便于单测替换(测试里 monkeypatch 这个函数即可)。
+    """
+    try:
+        import aiohttp
+    except Exception as e:  # noqa: BLE001
+        logger.debug(f"直连 B 站需要 aiohttp: {e}")
+        return None
+
+    headers = {
+        "User-Agent": BILI_UA,
+        "Referer": referer,
+        "Origin": "https://space.bilibili.com",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "zh-CN,zh;q=0.9",
+    }
+    if cookie:
+        headers["Cookie"] = cookie
+    try:
+        timeout = aiohttp.ClientTimeout(total=10)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(url, params=params, headers=headers) as resp:
+                status = resp.status
+                if status != 200:
+                    logger.debug(f"B 站直连 HTTP {status}: {url}")
+                    return None
+                body = await resp.json(content_type=None)
+    except Exception as e:  # noqa: BLE001
+        logger.debug(f"B 站直连失败: {type(e).__name__}: {e}")
+        return None
+
+    if not isinstance(body, dict):
+        return None
+    if body.get("code") != 0:
+        logger.debug(f"B 站直连返回 code={body.get('code')} msg={body.get('message')}")
+        return None
+    data = body.get("data")
+    return data if isinstance(data, dict) else None
+
+
+async def _direct_dynamic(mid: str, cookie: str) -> Optional[dict]:
+    return await _http_json(
+        BILI_DYNAMIC_URL,
+        {"host_mid": mid, "offset": "", "platform": "web"},
+        cookie,
+        f"https://space.bilibili.com/{mid}/dynamic",
+    )
+
+
+async def _direct_live(mid: str, cookie: str) -> Optional[dict]:
+    return await _http_json(BILI_LIVE_URL, {"mid": mid}, cookie,
+                            f"https://space.bilibili.com/{mid}")
+
+
+async def _direct_card(mid: str, cookie: str) -> Optional[dict]:
+    return await _http_json(BILI_CARD_URL, {"mid": mid}, cookie,
+                            f"https://space.bilibili.com/{mid}")
+
+
+def _cookie_of(amagi: Any) -> str:
+    return str(getattr(amagi, "bilibili_cookie", "") or "").strip()
+
+
 async def get_user_card(amagi, mid: str) -> Optional[dict]:
     """用户名片(card 段): { mid, name, face, fans, sign, ... }"""
     if not mid:
         return None
-    payload = await amagi.request(
-        "/api/bilibili/fetch_user_profile",
-        {"methodType": "userCard", "host_mid": mid},
-    )
-    body = _unwrap(payload)
+    body = await _direct_card(mid, _cookie_of(amagi))
+    if body is None:
+        payload = await amagi.request(
+            "/api/bilibili/fetch_user_profile",
+            {"methodType": "userCard", "host_mid": mid},
+        )
+        body = _unwrap(payload)
     if not isinstance(body, dict):
         return None
     card = body.get("card")
@@ -199,11 +281,13 @@ async def get_user_dynamics(amagi, mid: str) -> Optional[List[dict]]:
     """用户主页动态列表(新 → 旧); 失败/异常时抛 AmagiError 或返回 None"""
     if not mid:
         return None
-    payload = await amagi.request(
-        "/api/bilibili/fetch_user_dynamic",
-        {"methodType": "userDynamicList", "host_mid": mid},
-    )
-    body = _unwrap(payload)
+    body = await _direct_dynamic(mid, _cookie_of(amagi))
+    if body is None:
+        payload = await amagi.request(
+            "/api/bilibili/fetch_user_dynamic",
+            {"methodType": "userDynamicList", "host_mid": mid},
+        )
+        body = _unwrap(payload)
     if not isinstance(body, dict):
         return None
     items = body.get("items")
@@ -242,11 +326,13 @@ async def get_live_snapshot(amagi, mid: str) -> Optional[dict]:
     """
     if not mid:
         return None
-    payload = await amagi.request(
-        "/api/bilibili/fetch_user_live_status",
-        {"methodType": "userLiveStatus", "host_mid": mid},
-    )
-    body = _unwrap(payload)
+    body = await _direct_live(mid, _cookie_of(amagi))
+    if body is None:
+        payload = await amagi.request(
+            "/api/bilibili/fetch_user_live_status",
+            {"methodType": "userLiveStatus", "host_mid": mid},
+        )
+        body = _unwrap(payload)
     if not isinstance(body, dict):
         return None
 
