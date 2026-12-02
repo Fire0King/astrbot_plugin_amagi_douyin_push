@@ -19,6 +19,8 @@ B 站数据适配层 —— 获取 B 站数据并统一成插件内部结构。
 与抖音部分的语义保持一致; 图文/转发/专栏动态默认忽略(需要时可在此扩展)。
 """
 
+import asyncio
+import random
 import re
 from typing import Any, Dict, List, Optional
 
@@ -192,17 +194,44 @@ def extract_video(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 # 请求封装
 # ============================================================================
 
-async def _http_json(url: str, params: Dict[str, Any], cookie: str, referer: str) -> Optional[dict]:
+class BiliHttpError(Exception):
+    """直连 B 站单次请求失败(可重试)"""
+
+
+async def _http_once(url: str, params: Dict[str, Any], headers: Dict[str, str],
+                     timeout: float = 10.0) -> dict:
+    """发起一次请求, 成功返回 B 站 `data` 段, 否则抛 BiliHttpError"""
+    import aiohttp
+
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as session:
+        async with session.get(url, params=params, headers=headers) as resp:
+            if resp.status != 200:
+                raise BiliHttpError(f"HTTP {resp.status}")
+            body = await resp.json(content_type=None)
+    if not isinstance(body, dict):
+        raise BiliHttpError("响应不是 JSON 对象")
+    if body.get("code") != 0:
+        raise BiliHttpError(f"code={body.get('code')} ({body.get('message')})")
+    data = body.get("data")
+    if not isinstance(data, dict):
+        raise BiliHttpError("响应缺少 data")
+    return data
+
+
+async def _http_json(
+    url: str,
+    params: Dict[str, Any],
+    cookie: str,
+    referer: str,
+    retries: int = 3,
+) -> Optional[dict]:
     """直连 B 站 GET 接口, 返回 B 站响应的 `data` 段(失败返回 None)。
 
-    单独抽出来是为了便于单测替换(测试里 monkeypatch 这个函数即可)。
-    """
-    try:
-        import aiohttp
-    except Exception as e:  # noqa: BLE001
-        logger.debug(f"直连 B 站需要 aiohttp: {e}")
-        return None
+    B 站对同一 IP 的请求会间歇性风控(-352 / -412), 单次失败很常见,
+    所以这里带**重试 + 指数退避 + 随机抖动**; 只有全部尝试都失败才返回 None。
 
+    单独抽出来是为了便于单测替换(测试里 monkeypatch `_http_once` 即可)。
+    """
     headers = {
         "User-Agent": BILI_UA,
         "Referer": referer,
@@ -212,26 +241,24 @@ async def _http_json(url: str, params: Dict[str, Any], cookie: str, referer: str
     }
     if cookie:
         headers["Cookie"] = cookie
-    try:
-        timeout = aiohttp.ClientTimeout(total=10)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(url, params=params, headers=headers) as resp:
-                status = resp.status
-                if status != 200:
-                    logger.debug(f"B 站直连 HTTP {status}: {url}")
-                    return None
-                body = await resp.json(content_type=None)
-    except Exception as e:  # noqa: BLE001
-        logger.debug(f"B 站直连失败: {type(e).__name__}: {e}")
-        return None
 
-    if not isinstance(body, dict):
-        return None
-    if body.get("code") != 0:
-        logger.debug(f"B 站直连返回 code={body.get('code')} msg={body.get('message')}")
-        return None
-    data = body.get("data")
-    return data if isinstance(data, dict) else None
+    retries = max(1, int(retries))
+    last_error = ""
+    for attempt in range(retries):
+        try:
+            return await _http_once(url, params, headers)
+        except Exception as e:  # noqa: BLE001
+            last_error = f"{type(e).__name__}: {e}"
+
+        if attempt + 1 < retries:
+            delay = 1.5 * (attempt + 1) + random.uniform(0, 0.8)
+            logger.info(
+                f"B 站直连失败({last_error}), {delay:.1f}s 后重试 (第 {attempt + 1} 次失败)"
+            )
+            await asyncio.sleep(delay)
+
+    logger.warning(f"B 站直连放弃(已重试 {retries} 次): {last_error} | {url}")
+    return None
 
 
 async def _direct_dynamic(mid: str, cookie: str) -> Optional[dict]:
@@ -263,10 +290,13 @@ async def get_user_card(amagi, mid: str) -> Optional[dict]:
         return None
     body = await _direct_card(mid, _cookie_of(amagi))
     if body is None:
-        payload = await amagi.request(
-            "/api/bilibili/fetch_user_profile",
-            {"methodType": "userCard", "host_mid": mid},
-        )
+        try:
+            payload = await amagi.request(
+                "/api/bilibili/fetch_user_profile",
+                {"methodType": "userCard", "host_mid": mid},
+            )
+        except Exception as e:  # noqa: BLE001
+            raise RuntimeError(f"B站直连失败且 amagi 兜底也失败: {e}") from e
         body = _unwrap(payload)
     if not isinstance(body, dict):
         return None
@@ -283,10 +313,13 @@ async def get_user_dynamics(amagi, mid: str) -> Optional[List[dict]]:
         return None
     body = await _direct_dynamic(mid, _cookie_of(amagi))
     if body is None:
-        payload = await amagi.request(
-            "/api/bilibili/fetch_user_dynamic",
-            {"methodType": "userDynamicList", "host_mid": mid},
-        )
+        try:
+            payload = await amagi.request(
+                "/api/bilibili/fetch_user_dynamic",
+                {"methodType": "userDynamicList", "host_mid": mid},
+            )
+        except Exception as e:  # noqa: BLE001
+            raise RuntimeError(f"B站直连失败且 amagi 兜底也失败: {e}") from e
         body = _unwrap(payload)
     if not isinstance(body, dict):
         return None
@@ -328,10 +361,13 @@ async def get_live_snapshot(amagi, mid: str) -> Optional[dict]:
         return None
     body = await _direct_live(mid, _cookie_of(amagi))
     if body is None:
-        payload = await amagi.request(
-            "/api/bilibili/fetch_user_live_status",
-            {"methodType": "userLiveStatus", "host_mid": mid},
-        )
+        try:
+            payload = await amagi.request(
+                "/api/bilibili/fetch_user_live_status",
+                {"methodType": "userLiveStatus", "host_mid": mid},
+            )
+        except Exception as e:  # noqa: BLE001
+            raise RuntimeError(f"B站直连失败且 amagi 兜底也失败: {e}") from e
         body = _unwrap(payload)
     if not isinstance(body, dict):
         return None

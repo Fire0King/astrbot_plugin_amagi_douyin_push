@@ -84,6 +84,8 @@ class DouyinListener:
         self.dispatcher = dispatcher or SubscriptionNotificationDispatcher(context)
 
         self.interval_secs = max(10, int(cfg.get("poll_interval", 60)))
+        # B 站接口对同一 IP 有频率风控, 单独用更长的轮询间隔(默认 120s)
+        self.bili_interval_secs = max(30, int(cfg.get("bilibili_poll_interval", 120) or 120))
         self.enable_live = cfg.get("enable_live_monitor", True)
         # B 站为附属功能: 默认关闭, 开启后才轮询 B 站订阅
         self.enable_bilibili = bool(cfg.get("enable_bilibili", False))
@@ -803,7 +805,7 @@ class DouyinListener:
                         if record.sub_type == 'video' and _is_platform(record, 'bilibili'):
                             await self._check_bili_videos(sub_user, record)
                 self.last_bili_video_scan_at = time.time()
-                await asyncio.sleep(self.interval_secs)
+                await asyncio.sleep(self.bili_interval_secs)
             except asyncio.CancelledError:
                 break
             except Exception as e:  # noqa: BLE001
@@ -821,7 +823,7 @@ class DouyinListener:
                         if record.sub_type == 'live' and _is_platform(record, 'bilibili'):
                             await self._check_bili_live_status(sub_user, record)
                 self.last_bili_live_scan_at = time.time()
-                await asyncio.sleep(self.interval_secs)
+                await asyncio.sleep(self.bili_interval_secs)
             except asyncio.CancelledError:
                 break
             except Exception as e:  # noqa: BLE001

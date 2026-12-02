@@ -17,6 +17,12 @@
         "default": 60,
         "minimum": 10
     },
+    "bilibili_poll_interval": {
+        "description": "B站监控的轮询间隔（秒）：B站接口对同一 IP 有频率风控，建议比抖音更慢",
+        "type": "int",
+        "default": 120,
+        "minimum": 30
+    },
     "enable_live_monitor": {
         "description": "是否启用直播间上下播监控",
         "type": "bool",
