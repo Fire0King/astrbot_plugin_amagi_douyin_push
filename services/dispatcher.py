@@ -73,6 +73,24 @@ class SubscriptionNotificationDispatcher:
     # 平台未就绪时的重试间隔(秒)
     RETRY_DELAY_SECS = 3.0
 
+    # 这些异常多半是"协议端临时抖动"(掉线/重连/超时), 值得重试一次
+    TRANSIENT_ERROR_HINTS = (
+        "apinotavailable",
+        "timeout",
+        "connectionerror",
+        "connectionreset",
+        "connectionclosed",
+        "clientconnector",
+        "serverdisconnected",
+        "disconnected",
+        "websocket",
+    )
+
+    @classmethod
+    def _is_transient_send_error(cls, exc: BaseException) -> bool:
+        text = f"{type(exc).__name__}: {exc}".lower()
+        return any(hint in text for hint in cls.TRANSIENT_ERROR_HINTS)
+
     def __init__(
         self,
         context: Any,
@@ -237,6 +255,16 @@ class SubscriptionNotificationDispatcher:
                     f"category={notification.category} content_id={notification.content_id} "
                     f"error={e!r}"
                 )
+                # ApiNotAvailable / 连接被重置这类"平台抖动"值得重试一次:
+                # QQ 协议端偶发掉线/重连时抛的就是这种异常, 几秒后通常就恢复了
+                if attempt == 0 and self._is_transient_send_error(e):
+                    logger.warning(
+                        f"发送异常看起来是平台抖动({type(e).__name__}), "
+                        f"{self.RETRY_DELAY_SECS:.0f} 秒后重试发送: "
+                        f"sub_user={notification.sub_user} content_id={notification.content_id}"
+                    )
+                    await asyncio.sleep(self.RETRY_DELAY_SECS)
+                    continue
                 return DispatchResult(sent=False, reason=str(e) or type(e).__name__)
 
             if ok is not False:
