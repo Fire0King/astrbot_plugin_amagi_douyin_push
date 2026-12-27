@@ -77,6 +77,15 @@ BILI_LIVE_END_TEXT = """⚫ {nickname} 已下播
 📺 本次直播: {title}
 🔗 {url}"""
 
+# 动态类型 → 中文标签
+BILI_DYNAMIC_LABELS = {
+    "draw": "图文",
+    "word": "动态",
+    "article": "专栏",
+    "forward": "转发",
+    "dynamic": "动态",
+}
+
 
 class Renderer:
     """消息渲染器"""
@@ -149,6 +158,8 @@ class Renderer:
                 img_path = await self.cards.arender_bili_video_card(data)
             elif kind == "bili_live":
                 img_path = await self.cards.arender_bili_live_card(data)
+            elif kind == "bili_dynamic":
+                img_path = await self.cards.arender_bili_dynamic_card(data)
             else:
                 img_path = await self.cards.arender_video_card(data)
             if img_path:
@@ -353,6 +364,57 @@ class Renderer:
             "url": url,
             "is_live": is_live,
         }, local_kind="bili_live")
+        return text, img_path
+
+    async def render_bili_dynamic(self, dyn: dict) -> Tuple[str, Optional[str]]:
+        """
+        渲染 B 站非视频动态消息。返回 (消息文本, 可选的图片路径)
+
+        dyn 为 core.bilibili.extract_dynamic() 归一化后的结构。
+        """
+        author = dyn.get("author") or {}
+        nickname = author.get("name") or "B站UP主"
+        kind = str(dyn.get("kind") or "dynamic")
+        label = BILI_DYNAMIC_LABELS.get(kind, "动态")
+        title = str(dyn.get("title") or "").strip()
+        body = str(dyn.get("text") or "").strip()
+        url = dyn.get("url") or ""
+        images = dyn.get("images") or []
+        fwd = dyn.get("forward") if isinstance(dyn.get("forward"), dict) else {}
+
+        parts = [f"📝 {nickname} 发布了新{label}"]
+        if title:
+            parts.append(f"📰 {title}")
+        if body:
+            parts.append(body[:300] + ("…" if len(body) > 300 else ""))
+        if fwd and (fwd.get("author") or fwd.get("text") or fwd.get("title")):
+            line = f"🔁 转发自 @{fwd.get('author') or '原动态'}"
+            fwd_title = str(fwd.get("title") or "").strip()
+            fwd_text = str(fwd.get("text") or "").strip()
+            if fwd_title:
+                line += f"：{fwd_title}"
+            if fwd_text:
+                line += f" {fwd_text[:160]}"
+            parts.append(line)
+        if images:
+            parts.append(f"🖼 {len(images)} 张配图")
+        parts.append(f"🔗 {url}")
+        text = "\n".join(parts)
+
+        img_path = await self._render_card(None, {
+            "nickname": nickname,
+            "avatar": author.get("face") or "",
+            "kind": kind,
+            "label": label,
+            "title": title,
+            "text": body,
+            "images": images[:9],
+            "cover": dyn.get("cover") or "",
+            "url": url,
+            "forward_author": str(fwd.get("author") or ""),
+            "forward_title": str(fwd.get("title") or ""),
+            "forward_text": str(fwd.get("text") or ""),
+        }, local_kind="bili_dynamic")
         return text, img_path
 
     def render_bili_user_info(self, card: dict) -> str:

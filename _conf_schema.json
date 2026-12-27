@@ -23,6 +23,13 @@
         "default": 120,
         "minimum": 30
     },
+    "bilibili_dynamic_max_push": {
+        "description": "B站动态（图文/专栏/转发）每次检查最多推送的新动态条数，防止一次补推刷屏",
+        "type": "int",
+        "default": 5,
+        "minimum": 1,
+        "maximum": 10
+    },
     "enable_live_monitor": {
         "description": "是否启用直播间上下播监控",
         "type": "bool",

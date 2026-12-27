@@ -683,6 +683,163 @@ class CardRenderer:
 
         return self._save(canvas, "bv")
 
+    # ---------------- B 站动态卡片 (图文/纯文字/专栏/转发) ----------------
+
+    def render_bili_dynamic_card(self, data: dict) -> Optional[str]:
+        """
+        B 站非视频动态卡片。
+
+        版式: 头部(头像 + 昵称 + 类型标签) → 可选标题 → 正文(最多 4 行) →
+        转发摘要(可选) → 配图网格(最多 9 张; 单图按 contain 展示, 多图 3 列方形网格) → 链接。
+        """
+        u = self._u
+        nickname = str(data.get("nickname") or "B站UP主")
+        label = str(data.get("label") or "动态")
+        title = str(data.get("title") or "")
+        text = str(data.get("text") or "")
+        url = str(data.get("url") or "")
+        images = [str(x) for x in (data.get("images") or []) if x][:9]
+        fwd_author = str(data.get("forward_author") or "")
+        fwd_title = str(data.get("forward_title") or "")
+        fwd_text = str(data.get("forward_text") or "")
+
+        f_nick = self.font(u(16), bold=True)
+        f_tag = self.font(u(12), bold=True)
+        f_title = self.font(u(15), bold=True)
+        f_body = self.font(u(14))
+        f_fwd = self.font(u(12))
+        f_url = self.font(u(11))
+        f_avatar = self.font(u(18), bold=True)
+
+        avatar = self._load_image(str(data.get("avatar") or ""))
+        card_w = u(CARD_WIDTH)
+        inner_w = card_w - u(32)
+        pad = u(PAGE_PAD)
+        probe = ImageDraw.Draw(Image.new("RGB", (10, 10)))
+
+        title_lines = _wrap_text(probe, title, f_title, inner_w, max_lines=2) if title else []
+        body_lines = _wrap_text(probe, text, f_body, inner_w, max_lines=4) if text else []
+        fwd_head = ""
+        fwd_lines: List[str] = []
+        if fwd_author or fwd_title or fwd_text:
+            fwd_head = f"转发自 @{fwd_author or '原动态'}" + (f"：{fwd_title}" if fwd_title else "")
+            if fwd_text:
+                fwd_lines = _wrap_text(probe, fwd_text, f_fwd, inner_w, max_lines=2)
+        fwd_head_lines = _wrap_text(probe, fwd_head, f_fwd, inner_w, max_lines=1) if fwd_head else []
+        url_lines = _wrap_text(probe, url, f_url, inner_w, max_lines=1)
+
+        title_lh = u(21)
+        body_lh = u(20)
+        fwd_lh = u(18)
+        header_h = u(68)
+
+        n_img = len(images)
+        cell_gap = u(6)
+        img_area_h = 0
+        cell = 0
+        if n_img == 1:
+            img_area_h = u(240)
+        elif n_img >= 2:
+            cols = 3
+            rows = (n_img + cols - 1) // cols
+            cell = (inner_w - cell_gap * (cols - 1)) // cols
+            img_area_h = rows * cell + (rows - 1) * cell_gap
+
+        body_h = u(10)
+        if title_lines:
+            body_h += len(title_lines) * title_lh + u(6)
+        if body_lines:
+            body_h += len(body_lines) * body_lh + u(8)
+        if fwd_head_lines or fwd_lines:
+            body_h += len(fwd_head_lines) * fwd_lh + len(fwd_lines) * fwd_lh + u(8)
+        if img_area_h:
+            body_h += img_area_h + u(10)
+        body_h += u(8) + (u(16) if url_lines else 0) + u(12)
+
+        card_h = header_h + body_h
+        canvas = Image.new("RGB", (card_w + pad * 2, card_h + pad * 2), BG_COLOR)
+        draw = ImageDraw.Draw(canvas)
+        card_x, card_y = pad, pad
+        draw.rounded_rectangle((card_x, card_y, card_x + card_w, card_y + card_h),
+                               radius=u(CARD_RADIUS), fill=CARD_COLOR)
+
+        # 头部
+        avatar_size = u(40)
+        avatar_img = _circle_avatar(avatar, avatar_size, nickname, f_avatar)
+        avatar_xy = (card_x + u(16), card_y + u(14))
+        canvas.paste(avatar_img, avatar_xy, avatar_img)
+        draw = ImageDraw.Draw(canvas)
+        draw.ellipse((avatar_xy[0], avatar_xy[1],
+                      avatar_xy[0] + avatar_size, avatar_xy[1] + avatar_size),
+                     outline=BILI_ACCENT, width=max(2, u(2)))
+        draw.text((card_x + u(66), card_y + u(18)),
+                  _ellipsize(probe, nickname, f_nick, inner_w - u(60)),
+                  font=f_nick, fill=TEXT_MAIN)
+        _draw_dot(draw, card_x + u(66), card_y + u(48), u(8), BILI_ACCENT)
+        draw.text((card_x + u(78), card_y + u(44)), f"新{label}", font=f_tag, fill=BILI_ACCENT)
+
+        y = card_y + header_h + u(10)
+
+        # 标题
+        for line in title_lines:
+            draw.text((card_x + u(16), y), line, font=f_title, fill=TEXT_MAIN)
+            y += title_lh
+        if title_lines:
+            y += u(6)
+
+        # 正文
+        for line in body_lines:
+            draw.text((card_x + u(16), y), line, font=f_body, fill=TEXT_BODY)
+            y += body_lh
+        if body_lines:
+            y += u(8)
+
+        # 转发摘要
+        for line in fwd_head_lines:
+            draw.text((card_x + u(16), y), line, font=f_fwd, fill=BILI_ACCENT)
+            y += fwd_lh
+        for line in fwd_lines:
+            draw.text((card_x + u(16), y), line, font=f_fwd, fill=TEXT_WEAK)
+            y += fwd_lh
+        if fwd_head_lines or fwd_lines:
+            y += u(8)
+
+        # 配图
+        if n_img == 1:
+            box_h = u(240)
+            img = self._load_image(images[0])
+            if img is not None:
+                fitted = _fit_contain(img.convert("RGB"), inner_w, box_h)
+                bx = card_x + u(16) + (inner_w - fitted.width) // 2
+                canvas.paste(fitted, (bx, y))
+            else:
+                draw.rectangle((card_x + u(16), y, card_x + u(16) + inner_w, y + box_h),
+                               fill=COVER_BG)
+            draw = ImageDraw.Draw(canvas)
+            y += box_h + u(10)
+        elif n_img >= 2:
+            cols = 3
+            for idx, src in enumerate(images):
+                row, col = divmod(idx, cols)
+                x = card_x + u(16) + col * (cell + cell_gap)
+                yy = y + row * (cell + cell_gap)
+                draw.rectangle((x, yy, x + cell, yy + cell), fill=COVER_BG)
+                img = self._load_image(src)
+                if img is not None:
+                    canvas.paste(_fit_cover(img.convert("RGB"), cell, cell), (x, yy))
+            draw = ImageDraw.Draw(canvas)
+            rows = (n_img + cols - 1) // cols
+            y += rows * cell + (rows - 1) * cell_gap + u(10)
+
+        # 链接
+        if url_lines:
+            y += u(8)
+            for line in url_lines:
+                draw.text((card_x + u(16), y), line, font=f_url, fill=TEXT_FAINT)
+                y += u(16)
+
+        return self._save(canvas, "bd")
+
     # ---------------- B 站直播卡片 ----------------
 
     def render_bili_live_card(self, data: dict) -> Optional[str]:
@@ -782,6 +939,9 @@ class CardRenderer:
 
     async def arender_bili_live_card(self, data: dict) -> Optional[str]:
         return await asyncio.to_thread(self.render_bili_live_card, data)
+
+    async def arender_bili_dynamic_card(self, data: dict) -> Optional[str]:
+        return await asyncio.to_thread(self.render_bili_dynamic_card, data)
 
 
 def _ellipsize(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont,

@@ -27,7 +27,7 @@ from typing import Any, Awaitable, Callable, Literal, Optional
 from astrbot.api import logger
 from astrbot.api.event import MessageChain
 
-NotificationCategory = Literal["video", "live"]
+NotificationCategory = Literal["video", "dynamic", "live"]
 SentHook = Callable[["SubscriptionNotification"], None | Awaitable[None]]
 
 # unified_msg_origin 里的群聊标记, 形如 "qian:GroupMessage:123456"
@@ -43,7 +43,7 @@ class SubscriptionNotification:
     chain_parts: list[Any]
     """消息组件列表(Image/File/Plain/AtAll...)"""
     category: NotificationCategory = "video"
-    """通知类型: video(视频更新) / live(直播上下播)"""
+    """通知类型: video(视频更新) / dynamic(B 站非视频动态) / live(直播上下播)"""
     content_id: Optional[str] = None
     """内容标识(如 aweme_id), 仅用于日志排查"""
     meta: dict[str, Any] = field(default_factory=dict)

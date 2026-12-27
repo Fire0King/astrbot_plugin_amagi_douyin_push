@@ -15,8 +15,11 @@ B 站数据适配层 —— 获取 B 站数据并统一成插件内部结构。
   直播状态  GET https://api.live.bilibili.com/room/v1/Room/getRoomInfoOld
   用户名片  GET https://api.bilibili.com/x/web-interface/card
 
-只推送「投稿视频」这一种动态(DYNAMIC_TYPE_AV / MAJOR_TYPE_ARCHIVE) + 直播上下播,
-与抖音部分的语义保持一致; 图文/转发/专栏动态默认忽略(需要时可在此扩展)。
+支持两种订阅:
+  - video   : 投稿视频动态(DYNAMIC_TYPE_AV / MAJOR_TYPE_ARCHIVE)
+  - dynamic : 非视频动态(图文 DRAW / 纯文字 WORD / 专栏 ARTICLE / 转发 FORWARD),
+              视频动态仍归 video 订阅, 避免同一条被推两遍
+直播上下播由 live 订阅负责。
 """
 
 import asyncio
@@ -50,6 +53,24 @@ BILI_ROOM_STATUS_ON = 1
 VIDEO_DYNAMIC_TYPE = "DYNAMIC_TYPE_AV"
 VIDEO_MAJOR_TYPE = "MAJOR_TYPE_ARCHIVE"
 
+# 非视频类动态 (dynamic 订阅): 图文 / 纯文字 / 专栏 / 转发
+DYNAMIC_TYPE_DRAW = "DYNAMIC_TYPE_DRAW"
+DYNAMIC_TYPE_WORD = "DYNAMIC_TYPE_WORD"
+DYNAMIC_TYPE_ARTICLE = "DYNAMIC_TYPE_ARTICLE"
+DYNAMIC_TYPE_FORWARD = "DYNAMIC_TYPE_FORWARD"
+SUPPORTED_DYNAMIC_TYPES = (
+    DYNAMIC_TYPE_DRAW,
+    DYNAMIC_TYPE_WORD,
+    DYNAMIC_TYPE_ARTICLE,
+    DYNAMIC_TYPE_FORWARD,
+)
+_DYNAMIC_KIND = {
+    DYNAMIC_TYPE_DRAW: "draw",
+    DYNAMIC_TYPE_WORD: "word",
+    DYNAMIC_TYPE_ARTICLE: "article",
+    DYNAMIC_TYPE_FORWARD: "forward",
+}
+
 # 用户主页 URL / 纯 UID
 _SPACE_URL_RE = re.compile(r"space\.bilibili\.com/(\d+)")
 _BARE_UID_RE = re.compile(r"^\d{3,12}$")
@@ -66,8 +87,10 @@ def _to_int(value: Any) -> Optional[int]:
 
 
 def _https(url: Any) -> str:
-    """B 站封面常回 http://, 交给协议端下载前统一升级为 https"""
+    """B 站封面/链接常回 http:// 或 //, 交给协议端下载前统一升级为 https"""
     text = str(url or "").strip()
+    if text.startswith("//"):
+        return "https:" + text
     if text.startswith("http://"):
         return "https://" + text[len("http://"):]
     return text
@@ -187,6 +210,144 @@ def extract_video(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             "name": str(author.get("name") or ""),
             "face": _https(author.get("face")),
         },
+    }
+
+
+# ============================================================================
+# 非视频动态解析 (dynamic 订阅: 图文 / 纯文字 / 专栏 / 转发)
+# ============================================================================
+
+def _media_of_dynamic(item: Any) -> Dict[str, Any]:
+    """提取一条动态(或其转发原文)的正文 / 标题 / 配图 / 链接。"""
+    if not isinstance(item, dict):
+        return {"text": "", "title": "", "images": [], "link": "", "major_type": ""}
+    modules = item.get("modules") if isinstance(item.get("modules"), dict) else {}
+    md = modules.get("module_dynamic") if isinstance(modules.get("module_dynamic"), dict) else {}
+    desc = md.get("desc") if isinstance(md.get("desc"), dict) else {}
+    text = str(desc.get("text") or "").strip()
+    major = md.get("major") if isinstance(md.get("major"), dict) else {}
+    major_type = str(major.get("type") or "")
+    title = ""
+    link = ""
+    images: List[str] = []
+
+    # 图文: major.draw.items[].src (实测常为 http://, 统一升级 https)
+    draw = major.get("draw") if isinstance(major.get("draw"), dict) else {}
+    for pic in (draw.get("items") or []):
+        if isinstance(pic, dict):
+            src = _https(pic.get("src") or pic.get("url") or "")
+            if src:
+                images.append(src)
+
+    # 专栏: major.article = {id, jump_url, title, desc, covers, label}
+    article = major.get("article") if isinstance(major.get("article"), dict) else {}
+    if article:
+        title = str(article.get("title") or "").strip()
+        desc_text = str(article.get("desc") or "").strip()
+        if desc_text:
+            text = f"{text}\n{desc_text}".strip() if text else desc_text
+        covers = article.get("covers")
+        if isinstance(covers, list):
+            for cover in covers:
+                if isinstance(cover, str) and cover:
+                    images.append(_https(cover))
+        link = _https(article.get("jump_url") or "")
+
+    # 新版图文可能用 MAJOR_TYPE_OPUS: {title, summary.text, pics[].url, jump_url}
+    opus = major.get("opus") if isinstance(major.get("opus"), dict) else {}
+    if opus:
+        if not title:
+            title = str(opus.get("title") or "").strip()
+        summary = opus.get("summary") if isinstance(opus.get("summary"), dict) else {}
+        summary_text = str(summary.get("text") or "").strip()
+        if summary_text:
+            text = f"{text}\n{summary_text}".strip() if text else summary_text
+        for pic in (opus.get("pics") or []):
+            if isinstance(pic, dict):
+                src = _https(pic.get("url") or pic.get("src") or "")
+                if src:
+                    images.append(src)
+        if not link:
+            link = _https(opus.get("jump_url") or "")
+
+    images = list(dict.fromkeys(images))[:9]
+    return {"text": text, "title": title, "images": images, "link": link,
+            "major_type": major_type}
+
+
+def is_supported_dynamic(item: Any) -> bool:
+    """是否为 dynamic 订阅要推送的非视频动态(图文/纯文字/专栏/转发)"""
+    if not isinstance(item, dict):
+        return False
+    return get_dynamic_type(item) in SUPPORTED_DYNAMIC_TYPES
+
+
+def extract_dynamic(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """
+    把一条非视频动态归一化成插件内部结构:
+
+      {
+        "dynamic_id": str, "type": str, "kind": draw|word|article|forward,
+        "text": str, "title": str, "images": [https...], "cover": str,
+        "url": str, "pub_ts": int, "pinned": bool,
+        "author": {"mid","name","face"},
+        "forward": None | {"type","author","face","text","title","images","link"},
+      }
+
+    转发动态: 正文是转发者的评论, forward 里是原动态的摘要; 转发者自己没配图时
+    用原动态的第一张图做封面。
+    """
+    if not is_supported_dynamic(item):
+        return None
+    dyn_type = get_dynamic_type(item)
+    modules = item.get("modules") if isinstance(item.get("modules"), dict) else {}
+    author = modules.get("module_author") if isinstance(modules.get("module_author"), dict) else {}
+    media = _media_of_dynamic(item)
+    dynamic_id = get_dynamic_id(item)
+
+    forward = None
+    if dyn_type == DYNAMIC_TYPE_FORWARD:
+        orig = item.get("orig")
+        if isinstance(orig, dict):
+            orig_modules = orig.get("modules") if isinstance(orig.get("modules"), dict) else {}
+            orig_author = orig_modules.get("module_author") if isinstance(orig_modules.get("module_author"), dict) else {}
+            orig_media = _media_of_dynamic(orig)
+            forward = {
+                "type": get_dynamic_type(orig),
+                "author": str(orig_author.get("name") or ""),
+                "face": _https(orig_author.get("face")),
+                "text": orig_media["text"],
+                "title": orig_media["title"],
+                "images": orig_media["images"],
+                "link": orig_media["link"],
+            }
+            if not media["images"] and orig_media["images"]:
+                media["images"] = orig_media["images"]
+
+    if dyn_type == DYNAMIC_TYPE_ARTICLE and media["link"]:
+        url = media["link"]
+    else:
+        url = f"https://t.bilibili.com/{dynamic_id}" if dynamic_id else media["link"]
+
+    return {
+        "dynamic_id": dynamic_id,
+        "type": dyn_type,
+        "kind": _DYNAMIC_KIND.get(dyn_type, "dynamic"),
+        "major_type": media["major_type"],
+        "text": media["text"],
+        "title": media["title"],
+        "images": media["images"],
+        "cover": media["images"][0] if media["images"] else "",
+        "url": url,
+        "link": media["link"],
+        "pub_ts": get_pub_ts(item),
+        "pinned": is_pinned(item),
+        "author": {
+            "mid": str(author.get("mid") or ""),
+            "name": str(author.get("name") or ""),
+            "face": _https(author.get("face")),
+        },
+        "forward": forward,
     }
 
 
@@ -340,6 +501,19 @@ async def get_user_videos(amagi, mid: str) -> Optional[List[dict]]:
         if video:
             videos.append(video)
     return videos
+
+
+async def get_bili_dynamic_posts(amagi, mid: str) -> Optional[List[dict]]:
+    """用户最新非视频动态列表(图文/纯文字/专栏/转发, 已归一化; 视频动态不在此列)"""
+    items = await get_user_dynamics(amagi, mid)
+    if items is None:
+        return None
+    posts: List[dict] = []
+    for item in items:
+        dyn = extract_dynamic(item)
+        if dyn:
+            posts.append(dyn)
+    return posts
 
 
 async def get_live_snapshot(amagi, mid: str) -> Optional[dict]:

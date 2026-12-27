@@ -9,6 +9,7 @@ from astrbot.api.message_components import AtAll, File, Image, Plain
 from astrbot.core.star import Context
 
 from ..core.bilibili import (
+    get_bili_dynamic_posts,
     get_live_snapshot as get_bili_live_snapshot,
     get_user_card as get_bili_user_card,
     get_user_videos as get_bili_user_videos,
@@ -86,6 +87,8 @@ class DouyinListener:
         self.interval_secs = max(10, int(cfg.get("poll_interval", 60)))
         # B 站接口对同一 IP 有频率风控, 单独用更长的轮询间隔(默认 120s)
         self.bili_interval_secs = max(30, int(cfg.get("bilibili_poll_interval", 120) or 120))
+        # 每次检查最多推送的新动态条数(防止一次补推刷屏)
+        self.bili_dynamic_max_push = max(1, min(10, int(cfg.get("bilibili_dynamic_max_push", 5) or 5)))
         self.enable_live = cfg.get("enable_live_monitor", True)
         # B 站为附属功能: 默认关闭, 开启后才轮询 B 站订阅
         self.enable_bilibili = bool(cfg.get("enable_bilibili", False))
@@ -100,12 +103,14 @@ class DouyinListener:
         self._video_task: Optional[asyncio.Task] = None
         self._live_task: Optional[asyncio.Task] = None
         self._bili_video_task: Optional[asyncio.Task] = None
+        self._bili_dynamic_task: Optional[asyncio.Task] = None
         self._bili_live_task: Optional[asyncio.Task] = None
 
         # 运行状态 (供 /dy_status 诊断)
         self.last_video_scan_at: float = 0.0
         self.last_live_scan_at: float = 0.0
         self.last_bili_video_scan_at: float = 0.0
+        self.last_bili_dynamic_scan_at: float = 0.0
         self.last_bili_live_scan_at: float = 0.0
         self.last_error: str = ""
         self._last_not_ready_log_at: float = 0.0
@@ -167,6 +172,8 @@ class DouyinListener:
         if self.enable_bilibili:
             self._bili_video_task = asyncio.create_task(self._bili_video_loop())
             tasks.append(self._bili_video_task)
+            self._bili_dynamic_task = asyncio.create_task(self._bili_dynamic_loop())
+            tasks.append(self._bili_dynamic_task)
             if self.enable_live:
                 self._bili_live_task = asyncio.create_task(self._bili_live_loop())
                 tasks.append(self._bili_live_task)
@@ -180,7 +187,7 @@ class DouyinListener:
         """停止后台监听 (等待任务真正结束, 避免与重启竞态)"""
         self._running = False
         for task in (self._video_task, self._live_task,
-                     self._bili_video_task, self._bili_live_task):
+                     self._bili_video_task, self._bili_dynamic_task, self._bili_live_task):
             if task is None or task.done():
                 continue
             task.cancel()
@@ -193,6 +200,7 @@ class DouyinListener:
         self._video_task = None
         self._live_task = None
         self._bili_video_task = None
+        self._bili_dynamic_task = None
         self._bili_live_task = None
         logger.info("监听服务已停止")
 
@@ -222,6 +230,7 @@ class DouyinListener:
             "last_video_scan": _ago(self.last_video_scan_at),
             "last_live_scan": _ago(self.last_live_scan_at),
             "last_bili_video_scan": _ago(self.last_bili_video_scan_at),
+            "last_bili_dynamic_scan": _ago(self.last_bili_dynamic_scan_at),
             "last_bili_live_scan": _ago(self.last_bili_live_scan_at),
             "last_error": self.last_error,
             "failing_checks": dict(self._fail_streak),
@@ -813,6 +822,24 @@ class DouyinListener:
                 logger.error(self.last_error)
                 await asyncio.sleep(10)
 
+    async def _bili_dynamic_loop(self):
+        """B 站非视频动态监控循环 (图文/纯文字/专栏/转发)"""
+        while self._running:
+            try:
+                all_subs = self.data_manager.get_all_subscriptions()
+                for sub_user, records in all_subs.items():
+                    for record in records:
+                        if record.sub_type == 'dynamic' and _is_platform(record, 'bilibili'):
+                            await self._check_bili_dynamics(sub_user, record)
+                self.last_bili_dynamic_scan_at = time.time()
+                await asyncio.sleep(self.bili_interval_secs)
+            except asyncio.CancelledError:
+                break
+            except Exception as e:  # noqa: BLE001
+                self.last_error = f"B站动态监控循环出错: {e}"
+                logger.error(self.last_error)
+                await asyncio.sleep(10)
+
     async def _bili_live_loop(self):
         """B 站直播监控循环"""
         while self._running:
@@ -969,6 +996,151 @@ class DouyinListener:
                 )
         except Exception as e:  # noqa: BLE001
             logger.error(f"推送B站投稿消息失败: {e}")
+
+    async def _check_bili_dynamics(self, sub_user: str, record: SubscriptionRecord):
+        """
+        检查 B 站 UP 主的非视频动态 (图文/纯文字/专栏/转发; 视频仍走 video 订阅)。
+
+        与投稿监控一致:
+          - 首次观测只写基线, 不推送;
+          - 以「动态 id 未见过 且 pub_ts >= 基线时间」判定新动态;
+          - 置顶旧动态天然不满足 pub_ts 条件;
+          - 每次最多推 bili_dynamic_max_push 条, 防止一次补推刷屏。
+        """
+        mid = record.uid
+        if not mid:
+            return
+
+        try:
+            await self.amagi.ensure_started()
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"ensure_started 异常: {e}")
+        if not self._bridge_ready():
+            self._log_not_ready()
+            return
+
+        try:
+            dynamics = await get_bili_dynamic_posts(self.amagi, mid)
+            self._note_check_ok(f"B站动态 {mid}")
+            if dynamics is None:
+                logger.debug(f"B站 UP {mid} 动态列表获取失败, 跳过本轮")
+                return
+
+            known_ids = {str(record.last_dynamic_id)} | set(record.recent_ids or [])
+            known_ids.discard("None")
+            baseline_time = int(record.last_dynamic_time or 0)
+
+            # 首次观测: 只记基线(避免把历史动态当成新动态刷屏)
+            if not record.last_dynamic_id and not baseline_time:
+                if not dynamics:
+                    logger.debug(f"B站 UP {mid} 暂无动态, 跳过基线")
+                    return
+                newest = max(dynamics, key=lambda d: d.get("pub_ts") or 0)
+                self._save_bili_dynamic_baseline(sub_user, record, dynamics, newest)
+                logger.info(
+                    f"首次记录B站 UP {mid} 的最新动态: {newest['dynamic_id']} "
+                    f"({newest.get('kind')}) (仅记录基线, 不推送; 之后的新动态才会推送)"
+                )
+                return
+
+            new_items = [
+                d for d in dynamics
+                if d["dynamic_id"] not in known_ids
+                and (not baseline_time or (d.get("pub_ts") or 0) >= baseline_time)
+            ]
+            if not new_items:
+                return
+
+            new_items.sort(key=lambda d: d.get("pub_ts") or 0)   # 旧 → 新依次推送
+            if len(new_items) > self.bili_dynamic_max_push:
+                new_items = new_items[-self.bili_dynamic_max_push:]
+            newest = new_items[-1]
+            updated_recent = list(dict.fromkeys(
+                [d["dynamic_id"] for d in new_items[::-1]]
+                + [str(record.last_dynamic_id)] + (record.recent_ids or [])
+            ))[:8]
+            self.data_manager.update_subscription(
+                sub_user, mid, 'dynamic', 'bilibili',
+                last_dynamic_id=newest["dynamic_id"],
+                last_dynamic_time=max(newest.get("pub_ts") or 0, baseline_time),
+                recent_ids=updated_recent,
+                nickname=newest["author"]["name"] or record.nickname,
+            )
+            logger.info(
+                f"检测到B站 UP {mid} 更新 {len(new_items)} 条动态: "
+                f"{[d['dynamic_id'] for d in new_items]}"
+            )
+
+            for dyn in new_items:
+                await self._push_bili_dynamic_message(sub_user, record, dyn)
+
+        except Exception as e:  # noqa: BLE001
+            self._note_check_failure(f"B站动态 {mid}", f"检查B站动态失败 (mid={mid}): {e}", e)
+
+    def _save_bili_dynamic_baseline(self, sub_user: str, record: SubscriptionRecord,
+                                    dynamics: list, latest: dict):
+        """写入 B 站动态基线 (last_dynamic_id / last_dynamic_time / recent_ids / nickname)"""
+        recent = [d["dynamic_id"] for d in sorted(
+            dynamics, key=lambda d: d.get("pub_ts") or 0, reverse=True)[:8]] or [latest["dynamic_id"]]
+        self.data_manager.update_subscription(
+            sub_user, record.uid, 'dynamic', 'bilibili',
+            last_dynamic_id=latest["dynamic_id"],
+            last_dynamic_time=latest.get("pub_ts") or 0,
+            recent_ids=recent,
+            nickname=latest["author"]["name"] or record.nickname,
+        )
+
+    async def _push_bili_dynamic_message(self, sub_user: str, record: SubscriptionRecord,
+                                         dyn: dict):
+        """推送 B 站动态消息"""
+        try:
+            url = dyn.get("url") or ""
+            cover = dyn.get("cover") or ""
+            dyn_id = dyn.get("dynamic_id") or ""
+            content_id = f"bili_dyn:{dyn_id}"
+
+            cached = self._get_cached_render(content_id)
+            if cached:
+                text, img_path = cached
+            else:
+                text, img_path = await self.renderer.render_bili_dynamic(dyn)
+                self._cache_render(content_id, text, img_path)
+
+            at_all = await self._check_atall_permission(sub_user, bool(record.at_all))
+
+            if img_path:
+                result = await self.dispatcher.publish(SubscriptionNotification(
+                    sub_user=sub_user,
+                    chain_parts=self._build_image_chain(
+                        img_path, sub_user, at_all, url,
+                        f"bili_dynamic_{dyn_id or 'x'}",
+                    ),
+                    category="dynamic",
+                    content_id=content_id,
+                    fallback_chain_parts=self._build_text_chain(at_all, text, cover),
+                ))
+            else:
+                result = await self.dispatcher.publish(SubscriptionNotification(
+                    sub_user=sub_user,
+                    chain_parts=self._build_text_chain(at_all, text, cover),
+                    category="dynamic",
+                    content_id=content_id,
+                ))
+
+            if result.sent:
+                logger.info(f"已向 {sub_user} 推送B站动态: {dyn_id} ({dyn.get('kind')})")
+            elif result.queued:
+                logger.info(
+                    f"B站动态 {dyn_id} 已排入延迟队列({result.reason}), 稍后推送至 {sub_user}"
+                )
+            elif result.dropped:
+                logger.info(f"静默期, 跳过推送B站动态 {dyn_id} ({result.reason})")
+            else:
+                logger.warning(
+                    f"B站动态 {dyn_id} 未送达 {sub_user}: {result.reason or '未知原因'}"
+                )
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"推送B站动态消息失败: {e}")
 
     async def _check_bili_live_status(self, sub_user: str, record: SubscriptionRecord):
         """检查 B 站 UP 主的开播/下播"""

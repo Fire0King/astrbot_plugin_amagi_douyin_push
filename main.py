@@ -11,6 +11,7 @@ from astrbot.api.event.filter import command, permission_type, PermissionType
 from astrbot.core.star.filter.command import GreedyStr
 
 from .core.bilibili import (
+    get_bili_dynamic_posts,
     get_live_snapshot as get_bili_live_snapshot,
     get_user_card as get_bili_user_card,
     get_user_videos as get_bili_user_videos,
@@ -103,7 +104,7 @@ def _extract_bili_cookie_from_file(path: Path) -> str:
     "astrbot_plugin_amagi_douyin_push",
     "Fire_King",
     "基于 amagi 的抖音视频更新与直播上下播推送插件",
-    "1.4.10",
+    "1.4.11",
     "https://github.com/Fire0King/astrbot_plugin_amagi_douyin_push"
 )
 class Main(Star):
@@ -515,12 +516,13 @@ class Main(Star):
     @command("bili_sub")
     async def bili_sub(self, event: AstrMessageEvent, raw_args: GreedyStr):
         """
-        订阅 B 站 UP 主的新投稿与开播/下播（附属功能）。
+        订阅 B 站 UP 主的新投稿、非视频动态与开播/下播（附属功能）。
 
         用法:
-          /bili_sub <UID|主页URL> [at_all|live_atall]  — 投稿+直播
-          /bili_sub video <UID|主页URL> [at_all]       — 仅投稿
-          /bili_sub live <UID|主页URL> [live_atall]    — 仅直播
+          /bili_sub <UID|主页URL> [at_all|live_atall]    — 投稿+直播
+          /bili_sub video <UID|主页URL> [at_all]         — 仅投稿
+          /bili_sub dynamic <UID|主页URL> [at_all]       — 仅动态(图文/专栏/转发, 不含视频)
+          /bili_sub live <UID|主页URL> [live_atall]      — 仅直播
         """
         sub_user = event.unified_msg_origin
         warn = self._bili_unavailable_msg()
@@ -535,6 +537,7 @@ class Main(Star):
                 "用法:\n"
                 "  /bili_sub <UID|主页URL> [at_all|live_atall]  # 投稿+直播\n"
                 "  /bili_sub video <UID|主页URL> [at_all]       # 仅投稿\n"
+                "  /bili_sub dynamic <UID|主页URL> [at_all]     # 仅动态(图文/专栏/转发)\n"
                 "  /bili_sub live <UID|主页URL> [live_atall]    # 仅直播\n"
                 "示例: /bili_sub https://space.bilibili.com/525972018 at_all"
             )
@@ -549,7 +552,7 @@ class Main(Star):
         filtered = [a for a in args if a not in ('at_all', 'live_atall')]
         sub_type = 'both'
         target = filtered[0]
-        if target in ('video', 'live', 'both') and len(filtered) > 1:
+        if target in ('video', 'live', 'dynamic', 'both') and len(filtered) > 1:
             sub_type = target
             target = filtered[1]
 
@@ -597,16 +600,26 @@ class Main(Star):
             )
             results.append(msg)
 
+        if sub_type == 'dynamic':
+            _, msg = await self.subscription_service.add_subscription(
+                sub_user, mid, 'dynamic',
+                nickname=nickname,
+                at_all=at_all,
+                platform='bilibili',
+            )
+            results.append(msg)
+
         await self._restart_listener()
         yield event.plain_result("\n".join(results))
 
     @command("bili_unsub")
     async def bili_unsub(self, event: AstrMessageEvent, raw_args: GreedyStr):
-        """取消 B 站订阅。用法: /bili_unsub <UID> [video/live]"""
+        """取消 B 站订阅。用法: /bili_unsub <UID> [video/live/dynamic]"""
         sub_user = event.unified_msg_origin
         args = raw_args.strip().split(None, 1) if raw_args.strip() else []
         if not args:
-            yield event.plain_result("❌ 请提供要取消订阅的 UID。\n用法: /bili_unsub <UID> [video/live]")
+            yield event.plain_result(
+                "❌ 请提供要取消订阅的 UID。\n用法: /bili_unsub <UID> [video/live/dynamic]")
             return
 
         uid = parse_mid(args[0]) or args[0]
@@ -622,7 +635,7 @@ class Main(Star):
 
         results = []
         removed = False
-        for st in ('video', 'live'):
+        for st in ('video', 'live', 'dynamic'):
             success, msg = await self.subscription_service.remove_subscription(
                 sub_user, uid, st, 'bilibili')
             results.append(msg)
@@ -642,7 +655,8 @@ class Main(Star):
 
         msg_parts = ["📋 B站订阅列表\n"]
         for i, r in enumerate(records, 1):
-            type_tag = "📺投稿" if r.sub_type == 'video' else "🔴直播"
+            type_tag = {'video': '📺投稿', 'live': '🔴直播',
+                        'dynamic': '📝动态'}.get(r.sub_type, r.sub_type)
             status = " 🟢直播中" if r.is_live else ""
             at_tag = " [@全体]" if r.at_all else (" [开播@全体]" if r.live_atall else "")
             msg_parts.append(f"{i}. {type_tag} {r.nickname or r.uid}{at_tag}{status}")
@@ -776,17 +790,18 @@ class Main(Star):
     @command("bili_test")
     async def bili_test(self, event: AstrMessageEvent, raw_args: GreedyStr):
         """
-        测试 B 站订阅功能。获取指定 UP 主的最新投稿/直播状态并推送测试消息，不保存订阅信息。
+        测试 B 站订阅功能。获取指定 UP 主的最新投稿/动态/直播状态并推送测试消息，不保存订阅信息。
 
         用法:
           /bili_test <UID|主页URL>         — 测试投稿推送
+          /bili_test dynamic <UID|主页URL> — 测试动态推送（图文/专栏/转发）
           /bili_test live <UID|主页URL>    — 测试直播状态
         """
         args = raw_args.strip().split(None, 1) if raw_args.strip() else []
         if not args:
             yield event.plain_result(
                 "❌ 请提供 B 站 UID 或主页URL。\n"
-                "用法: /bili_test <UID> 或 /bili_test live <UID>"
+                "用法: /bili_test <UID> / /bili_test dynamic <UID> / /bili_test live <UID>"
             )
             return
 
@@ -797,7 +812,8 @@ class Main(Star):
 
         sub_user = event.unified_msg_origin
         is_live_test = (args[0] == 'live' and len(args) > 1)
-        target = args[1] if is_live_test else args[0]
+        is_dynamic_test = (args[0] == 'dynamic' and len(args) > 1)
+        target = args[1] if (is_live_test or is_dynamic_test) else args[0]
 
         mid = parse_mid(target)
         if not mid:
@@ -854,6 +870,32 @@ class Main(Star):
                 yield event.plain_result(
                     f"✅ 直播状态: {'🟢 直播中' if is_live else '⭕ 未开播'}{detail}\n"
                     f"👤 {nickname} (UID {mid})\n测试消息已发送到当前会话"
+                )
+
+            elif is_dynamic_test:
+                yield event.plain_result(f"⏳ 正在查询 UP 主 {nickname} 的最新动态...")
+                dynamics = await get_bili_dynamic_posts(self.amagi, mid)
+                if not dynamics:
+                    yield event.plain_result(
+                        "❌ 未获取到非视频动态（可能该 UP 最近没有图文/专栏/转发），"
+                        "请检查 B 站凭据或 UID 是否正确")
+                    return
+
+                candidates = [d for d in dynamics if d.get("pub_ts")]
+                latest = max(candidates, key=lambda d: d.get("pub_ts") or 0) if candidates else dynamics[0]
+
+                record = SubscriptionRecord(
+                    sub_user=sub_user, uid=mid, sub_type='dynamic', platform='bilibili',
+                    nickname=nickname,
+                )
+                await self.listener._push_bili_dynamic_message(sub_user, record, latest)
+                kind_label = {'draw': '图文', 'word': '文字', 'article': '专栏',
+                              'forward': '转发'}.get(latest.get('kind'), '动态')
+                yield event.plain_result(
+                    f"✅ 已获取到 {nickname} 的最新{kind_label}动态\n"
+                    f"📝 {str(latest.get('title') or latest.get('text') or '无标题')[:50]}\n"
+                    f"🔗 {latest.get('url') or ''}\n"
+                    f"测试消息已发送到当前会话"
                 )
 
             else:
@@ -961,7 +1003,7 @@ class Main(Star):
                 msg_parts.append(f"\n📌 {sub_user}:")
                 for r in records:
                     total += 1
-                    tag = "📹" if r.sub_type == 'video' else "🔴"
+                    tag = {'video': '📹', 'dynamic': '📝'}.get(r.sub_type, '🔴')
                     name = r.nickname or r.uid
                     status = " 🟢" if r.is_live else ""
                     msg_parts.append(f"  {tag} {name} ({r.sub_type}){status}")
@@ -984,7 +1026,7 @@ class Main(Star):
         target_user = args[0]
         target_uid = parse_mid(args[1]) if args[1].isdigit() else args[1]
         platform = "bilibili" if any(a.lower() == "bilibili" for a in args[2:]) else "douyin"
-        for st in ['video', 'live']:
+        for st in ['video', 'live', 'dynamic']:
             self.data_manager.remove_subscription(target_user, target_uid, st, platform)
         await self._restart_listener()
         tag = "B站" if platform == "bilibili" else "抖音"
@@ -1235,6 +1277,7 @@ class Main(Star):
         all_subs = self.data_manager.get_all_subscriptions()
         video_subs = sum(1 for rs in all_subs.values() for r in rs if r.sub_type == 'video')
         live_subs = sum(1 for rs in all_subs.values() for r in rs if r.sub_type == 'live')
+        dynamic_subs = sum(1 for rs in all_subs.values() for r in rs if r.sub_type == 'dynamic')
 
         listener = self.listener.status_info()
         running = "🟢 运行中" if listener["running"] else "🔴 已停止"
@@ -1307,10 +1350,11 @@ class Main(Star):
             f"扫码登录: {'🔄 进行中' if self._login_busy() else '输入 /dy_login 可用'}\n"
             f"轮询间隔: {self.cfg.get('poll_interval', 60)}秒\n"
             f"直播监控: {'🟢 开启' if self.cfg.get('enable_live_monitor', True) else '🔴 关闭'}\n"
-            f"订阅总数: {total_subs} (视频 {video_subs} / 直播 {live_subs})\n"
+            f"订阅总数: {total_subs} (视频 {video_subs} / 动态 {dynamic_subs} / 直播 {live_subs})\n"
             f"{'=' * 20}\n"
             f"B站监控: {bili_state} (凭据{bili_cookie}, 订阅 {bili_subs})\n"
             f"B站投稿扫描: {listener['last_bili_video_scan']}\n"
+            f"B站动态扫描: {listener['last_bili_dynamic_scan']}\n"
             f"B站直播扫描: {listener['last_bili_live_scan']}\n"
             f"{'=' * 20}\n"
             f"amagi 桥接: {bridge_state} ({bridge['port']})\n"

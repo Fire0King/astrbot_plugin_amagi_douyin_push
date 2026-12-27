@@ -7,7 +7,7 @@ class SubscriptionRecord:
     """订阅记录"""
     sub_user: str                       # 会话标识（如 group_123456）
     uid: str                            # 抖音 sec_uid / B 站 mid
-    sub_type: str                       # 'video' 或 'live'
+    sub_type: str                       # 'video' / 'live' / 'dynamic'(B 站非视频动态)
     platform: str = "douyin"            # 'douyin' 或 'bilibili'（老数据无此字段 → 默认抖音）
     # 订阅时的标识信息
     sec_uid: str = ""                   # 用户的 sec_uid（抖音视频与直播监控共用; B 站留空）
@@ -15,6 +15,9 @@ class SubscriptionRecord:
     # 视频监控状态
     last_video_id: Optional[str] = None  # 最后推送的视频ID
     last_video_time: int = 0            # 基线视频的发布时间(create_time)，用于识别置顶/旧作品
+    # 动态监控状态 (B 站 dynamic 订阅)
+    last_dynamic_id: Optional[str] = None  # 最后推送的动态ID
+    last_dynamic_time: int = 0           # 基线动态的发布时间，用于识别置顶/旧动态
     # 直播监控状态
     is_live: bool = False               # 当前是否开播
     live_checked: bool = False          # 是否已建立直播状态基线（首次观测只记录不推送）

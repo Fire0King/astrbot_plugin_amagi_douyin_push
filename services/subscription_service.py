@@ -7,6 +7,7 @@ from ..core.models import SubscriptionRecord
 
 # 平台展示名 (用于提示文案)
 PLATFORM_NAMES = {"douyin": "抖音", "bilibili": "B站"}
+TYPE_NAMES = {"video": "视频", "live": "直播", "dynamic": "动态"}
 
 
 def _platform_name(platform: str) -> str:
@@ -34,7 +35,7 @@ class SubscriptionService:
     ) -> Tuple[bool, str]:
         """添加或更新订阅（已存在则更新 @全体 标志）"""
         platform = platform or "douyin"
-        type_name = "视频" if sub_type == 'video' else "直播"
+        type_name = TYPE_NAMES.get(sub_type, sub_type)
         prefix = "" if platform == "douyin" else "B站"
 
         # 检查是否已存在
@@ -94,7 +95,7 @@ class SubscriptionService:
         platform = platform or "douyin"
         success = self.data_manager.remove_subscription(sub_user, uid, sub_type, platform)
         if success:
-            type_name = "视频" if sub_type == 'video' else "直播"
+            type_name = TYPE_NAMES.get(sub_type, sub_type)
             prefix = "" if platform == "douyin" else "B站"
             return True, f"✅ 已取消{prefix}{type_name}订阅: {uid}"
         else:
