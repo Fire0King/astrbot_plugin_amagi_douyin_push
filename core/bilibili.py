@@ -239,6 +239,23 @@ def _media_of_dynamic(item: Any) -> Dict[str, Any]:
             if src:
                 images.append(src)
 
+    # 视频动态(用于"转发视频"时展示原视频标题/封面; dynamic 订阅本身不推 AV)
+    archive = major.get("archive") if isinstance(major.get("archive"), dict) else {}
+    if archive and major_type == "MAJOR_TYPE_ARCHIVE":
+        video_title = str(archive.get("title") or "").strip()
+        if not title:
+            title = video_title
+        bvid = str(archive.get("bvid") or "")
+        video_desc = str(archive.get("desc") or "").strip()
+        extra = video_title + (f"：{video_desc}" if video_desc else "")
+        if bvid:
+            extra = (extra + f" https://www.bilibili.com/video/{bvid}").strip()
+        if extra and not text:
+            text = extra
+        cover = _https(archive.get("cover") or "")
+        if cover:
+            images.append(cover)
+
     # 专栏: major.article = {id, jump_url, title, desc, covers, label}
     article = major.get("article") if isinstance(major.get("article"), dict) else {}
     if article:
