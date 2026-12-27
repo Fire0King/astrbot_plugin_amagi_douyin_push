@@ -104,7 +104,7 @@ def _extract_bili_cookie_from_file(path: Path) -> str:
     "astrbot_plugin_amagi_douyin_push",
     "Fire_King",
     "基于 amagi 的抖音视频更新与直播上下播推送插件",
-    "1.4.11",
+    "1.4.12",
     "https://github.com/Fire0King/astrbot_plugin_amagi_douyin_push"
 )
 class Main(Star):
@@ -513,16 +513,16 @@ class Main(Star):
             )
         return ""
 
-    @command("bili_sub")
+    @command("bili_push_sub")
     async def bili_sub(self, event: AstrMessageEvent, raw_args: GreedyStr):
         """
         订阅 B 站 UP 主的新投稿、非视频动态与开播/下播（附属功能）。
 
         用法:
-          /bili_sub <UID|主页URL> [at_all|live_atall]    — 投稿+直播
-          /bili_sub video <UID|主页URL> [at_all]         — 仅投稿
-          /bili_sub dynamic <UID|主页URL> [at_all]       — 仅动态(图文/专栏/转发, 不含视频)
-          /bili_sub live <UID|主页URL> [live_atall]      — 仅直播
+          /bili_push_sub <UID|主页URL> [at_all|live_atall]    — 投稿+直播
+          /bili_push_sub video <UID|主页URL> [at_all]         — 仅投稿
+          /bili_push_sub dynamic <UID|主页URL> [at_all]       — 仅动态(图文/专栏/转发, 不含视频)
+          /bili_push_sub live <UID|主页URL> [live_atall]      — 仅直播
         """
         sub_user = event.unified_msg_origin
         warn = self._bili_unavailable_msg()
@@ -535,11 +535,12 @@ class Main(Star):
             yield event.plain_result(
                 "❌ 请提供 B 站 UID 或主页链接。\n"
                 "用法:\n"
-                "  /bili_sub <UID|主页URL> [at_all|live_atall]  # 投稿+直播\n"
-                "  /bili_sub video <UID|主页URL> [at_all]       # 仅投稿\n"
-                "  /bili_sub dynamic <UID|主页URL> [at_all]     # 仅动态(图文/专栏/转发)\n"
-                "  /bili_sub live <UID|主页URL> [live_atall]    # 仅直播\n"
-                "示例: /bili_sub https://space.bilibili.com/525972018 at_all"
+                "  /bili_push_sub <UID|主页URL> [at_all|live_atall]  # 投稿+直播\n"
+                "  /bili_push_sub video <UID|主页URL> [at_all]       # 仅投稿\n"
+                "  /bili_push_sub dynamic <UID|主页URL> [at_all]     # 仅动态(图文/专栏/转发)\n"
+                "  /bili_push_sub live <UID|主页URL> [live_atall]    # 仅直播\n"
+                "示例: /bili_push_sub https://space.bilibili.com/525972018 at_all\n"
+                "（原 /bili_sub 与 astrbot_plugin_bilibili 的命令冲突，已改名）"
             )
             return
 

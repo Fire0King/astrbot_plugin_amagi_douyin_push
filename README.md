@@ -3,7 +3,7 @@
 一个 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 插件，用于**监控抖音用户的视频更新和直播状态**，实时推送开播提醒与视频发布通知到指定会话。
 
 > 🅱️ **附属功能：B 站订阅（可选）** — 同一个插件内还可以监控 **B 站 UP 主的新投稿、非视频动态（图文/专栏/转发）与开播/下播**，
-> 配置 `enable_bilibili: true` 后即可用 `/bili_sub` 订阅，卡片为本地 Pillow 自绘的 B 站风格。
+> 配置 `enable_bilibili: true` 后即可用 `/bili_push_sub` 订阅，卡片为本地 Pillow 自绘的 B 站风格。
 > 该功能默认关闭，**不影响抖音侧的既有行为**；B 站数据同样走 amagi 桥接，无需再装第二个插件。
 
 数据抓取基于 [amagi](https://github.com/ikenxuan/amagi)（Node.js SDK）。**无需 git 子模块、无需 pnpm、无需手动构建**：
@@ -33,8 +33,8 @@
   （B 站插件约 1440px）；文字按倍率矢量重绘，放大后依然锐利；竖版封面两侧用**封面自身的模糊图**铺底
 - 📐 **尺寸自适应** — 卡片超出平台图片限制时自动改以文件（File）发送，不再被平台拒收
 - ♻️ **渲染缓存** — 同一视频被多个会话订阅时只渲染一次；发送失败自动降级重发，推送不丢
-- 🅱️ **B 站订阅（附属功能，默认关闭）** — 开启 `enable_bilibili` 后，用 `/bili_sub` 订阅 B 站 UP 主：
-  新投稿（自动过滤置顶旧作）、**非视频动态**（图文/纯文字/专栏/转发，`/bili_sub dynamic`）与开播/下播推送，
+- 🅱️ **B 站订阅（附属功能，默认关闭）** — 开启 `enable_bilibili` 后，用 `/bili_push_sub` 订阅 B 站 UP 主：
+  新投稿（自动过滤置顶旧作）、**非视频动态**（图文/纯文字/专栏/转发，`/bili_push_sub dynamic`）与开播/下播推送，
   卡片为 B 站粉色风格的**本地 Pillow 自绘**；
   B 站凭据留空时会**自动借用 `astrbot_plugin_bilibili` 已保存的登录信息**，无需重复填写
 - 🧩 **amagi 数据桥接** — 插件自动拉起常驻 Node 进程运行 amagi HTTP 服务，本地调用抖音/B 站网页版接口
@@ -143,7 +143,7 @@ pip install -r requirements.txt
 | `live_ignore_delay` | 直播开播/下播是否忽略上面的延迟，默认开启（推荐：开播晚几分钟就没意义了） |
 | `login_timeout` | `/dy_login` 扫码登录等待秒数（60-600，默认 180），超时二维码作废 |
 | `reconnect_silent` | 重连静默：距上次成功推送超过 6 小时（断电/断网/长期失败）时，恢复后先静默一个轮询周期，避免积压更新一次性刷屏，默认关闭 |
-| `enable_bilibili` | **B 站订阅（附属功能）**：开启后可用 `/bili_sub` 订阅 UP 主投稿与开播，默认关闭 |
+| `enable_bilibili` | **B 站订阅（附属功能）**：开启后可用 `/bili_push_sub` 订阅 UP 主投稿与开播，默认关闭 |
 | `bilibili_dynamic_max_push` | B 站动态每次检查最多推送的新动态条数（默认 5，防止一次补推刷屏） |
 | `bilibili_cookie` | B 站凭据：留空时自动借用 `astrbot_plugin_bilibili` 已保存的登录信息；也可手动填 `SESSDATA=xxx; bili_jct=xxx; buvid3=xxx` |
 
@@ -208,10 +208,10 @@ pip install -r requirements.txt
 
 | 命令 | 说明 | 示例 |
 |------|------|------|
-| `/bili_sub <UID/主页URL> [选项]` | 订阅投稿**和**直播 | `/bili_sub https://space.bilibili.com/525972018` |
-| `/bili_sub video <UID/主页URL> [选项]` | 仅订阅投稿 | `/bili_sub video 525972018` |
-| `/bili_sub dynamic <UID/主页URL> [选项]` | 仅订阅非视频动态（图文/纯文字/专栏/转发） | `/bili_sub dynamic 525972018` |
-| `/bili_sub live <UID/主页URL> [选项]` | 仅订阅直播 | `/bili_sub live 525972018 live_atall` |
+| `/bili_push_sub <UID/主页URL> [选项]` | 订阅投稿**和**直播 | `/bili_push_sub https://space.bilibili.com/525972018` |
+| `/bili_push_sub video <UID/主页URL> [选项]` | 仅订阅投稿 | `/bili_push_sub video 525972018` |
+| `/bili_push_sub dynamic <UID/主页URL> [选项]` | 仅订阅非视频动态（图文/纯文字/专栏/转发） | `/bili_push_sub dynamic 525972018` |
+| `/bili_push_sub live <UID/主页URL> [选项]` | 仅订阅直播 | `/bili_push_sub live 525972018 live_atall` |
 | `/bili_unsub <UID> [video/live/dynamic]` | 取消订阅 | `/bili_unsub 525972018 dynamic` |
 | `/bili_list`（别名 `/B站订阅列表`） | 列出当前会话的 B 站订阅 | `/bili_list` |
 | `/bili_info <UID/主页URL>` | 查询 UP 主信息（昵称/粉丝数） | `/bili_info 525972018` |
@@ -454,7 +454,7 @@ OOM Killer 把 NapCat/AstrBot 干掉）。
 ### Q12: B 站订阅怎么用？为什么默认是关闭的？
 
 **开启方式**：在 WebUI 配置里把 `enable_bilibili` 打开（或手动写 `"enable_bilibili": true`），重载插件，
-然后 `/bili_sub 525972018` 即可。
+然后 `/bili_push_sub 525972018` 即可。
 
 **为什么默认关闭**：这是**附属功能**（抖音插件顺带做的 B 站支持），不开启时完全不会扫描 B 站、
 也不会占用额外的接口调用，保持抖音侧的原有行为不变。它存在的意义是"以前装的 B 站插件万一哪天用不了，
