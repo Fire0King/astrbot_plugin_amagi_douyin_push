@@ -186,6 +186,11 @@ class AmagiService:
         self.transient_retries: int = 0      # 触发过的重试次数
         self.transient_recovered: int = 0    # 重试后成功的次数
         self.last_transient_error: str = ""  # 最近一次上游偶发错误(供 /dy_status 展示)
+        # 抖音登录态提示: 抖音接口在未登录/登录失效时会在响应里带
+        # not_login_module.guide_login_tip_exist=true（"看更多最新作品"）。
+        # 用它来比 sid_guard 的 60 天更早发现"登录态已失效"。
+        self.douyin_login_required: bool = False
+        self.douyin_login_required_at: float = 0.0
         # 拉起桥接必须串行: 视频循环与直播循环是并发任务, 靠"3 秒时间窗"防重入并不可靠
         self._start_lock = asyncio.Lock()
 
@@ -220,6 +225,26 @@ class AmagiService:
 
     def set_cookie(self, cookie: str):
         self.cookie = (cookie or "").strip()
+
+    def reset_douyin_login_hint(self):
+        """更换 Cookie 后清掉旧的"需要重新登录"标记。"""
+        self.douyin_login_required = False
+        self.douyin_login_required_at = 0.0
+
+    def _note_douyin_login_hint(self, path: str, data: Any) -> None:
+        """根据抖音接口响应更新登录态标记（只处理抖音接口的 data）。"""
+        if not isinstance(data, dict) or not str(path).startswith("/api/douyin/"):
+            return
+        module = data.get("not_login_module")
+        if isinstance(module, dict):
+            if module.get("guide_login_tip_exist"):
+                self.douyin_login_required = True
+                self.douyin_login_required_at = time.time()
+            else:
+                self.douyin_login_required = False
+        elif "aweme_list" in data or "user" in data:
+            # 正常返回了作品/用户信息且没有登录引导 → 登录态有效
+            self.douyin_login_required = False
 
     @property
     def bilibili_cookie_configured(self) -> bool:
@@ -754,6 +779,7 @@ class AmagiService:
                 data = payload.get("data")
                 if data is None:
                     raise AmagiError(f"amagi 返回空数据: {path} {params}")
+                self._note_douyin_login_hint(path, data)
                 return data
 
             code = payload.get("code", "?")

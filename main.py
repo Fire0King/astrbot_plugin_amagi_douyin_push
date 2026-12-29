@@ -18,6 +18,7 @@ from .core.bilibili import (
     parse_mid,
 )
 from .core.cookie_utils import normalize_cookie
+from .core.cookie_status import ReminderStore, build_cookie_status
 from .core.credential_store import CredentialStore
 from .core.data_manager import DataManager
 from .core.douyin import (
@@ -35,6 +36,7 @@ from .services.dispatcher import SubscriptionNotificationDispatcher
 from .services.listener import DouyinListener
 from .services.renderer import Renderer
 from .services.subscription_service import SubscriptionService
+from .services.web_console import DouyinWebConsole
 
 # 插件根目录
 plugin_dir = Path(__file__).parent
@@ -104,7 +106,7 @@ def _extract_bili_cookie_from_file(path: Path) -> str:
     "astrbot_plugin_amagi_douyin_push",
     "Fire_King",
     "基于 amagi 的抖音视频更新与直播上下播推送插件",
-    "1.4.12",
+    "1.5.0",
     "https://github.com/Fire0King/astrbot_plugin_amagi_douyin_push"
 )
 class Main(Star):
@@ -125,6 +127,26 @@ class Main(Star):
         self.amagi.set_cookie(cookie)
         # 扫码登录: 后台任务(不占用命令处理流程, 避免被上层取消), 同一时间只允许一个
         self._login_task: Optional[asyncio.Task] = None
+        # Cookie 到期提醒 / WebUI 登录面板
+        try:
+            from astrbot.api.star import StarTools
+            self.data_dir = Path(
+                StarTools.get_data_dir(plugin_name="astrbot_plugin_amagi_douyin_push")
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"获取插件数据目录失败: {e}")
+            self.data_dir = plugin_dir
+        self.cookie_notify_enabled = bool(self.cfg.get("cookie_notify", True))
+        self.cookie_notify_warn_days = max(
+            1, min(30, int(self.cfg.get("cookie_notify_warn_days", 7) or 7))
+        )
+        self.cookie_notify_interval = max(
+            300, int(self.cfg.get("cookie_notify_interval_secs", 1800) or 1800)
+        )
+        self.cookie_notify_umo = str(self.cfg.get("cookie_notify_umo", "") or "").strip()
+        self._reminder = ReminderStore(self.data_dir / "cookie_reminder.json")
+        self._cookie_task: Optional[asyncio.Task] = None
+        self._web_console: Optional[DouyinWebConsole] = None
         # B 站凭据(附属功能): 可直接粘贴 SESSDATA=...; bili_jct=... 或整段 Cookie;
         # 留空时若开启了 enable_bilibili, 会尝试从 bilibili 插件的数据里借用
         self.enable_bilibili = bool(self.cfg.get("enable_bilibili", False))
@@ -176,6 +198,14 @@ class Main(Star):
         # 8. 启动后台监听
         self._listener_task: Optional[asyncio.Task] = None
         self._start_listener()
+
+        # 9. 注册 WebUI 抖音登录面板 + 启动 Cookie 到期提醒
+        try:
+            self._web_console = DouyinWebConsole(self)
+            self._web_console.register_routes()
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"注册 WebUI 登录面板失败: {e}")
+        self._cookie_task = asyncio.create_task(self._cookie_monitor_loop())
 
         if not cookie:
             logger.warning(
@@ -229,7 +259,7 @@ class Main(Star):
         )
         return ""
 
-    def _resolve_douyin_cookie(self) -> str:
+    def _resolve_douyin_cookie(self, log: bool = True) -> str:
         """
         取得抖音 Cookie。
 
@@ -247,10 +277,11 @@ class Main(Star):
         if stored:
             nickname = self.credentials.nickname() or "未知"
             source = self.credentials.source() or "qr_login"
-            logger.info(
-                f"抖音 Cookie: 使用已保存的凭据 (来源={source}, 昵称={nickname}, "
-                f"长度={len(stored)}, 不回显)"
-            )
+            if log:
+                logger.info(
+                    f"抖音 Cookie: 使用已保存的凭据 (来源={source}, 昵称={nickname}, "
+                    f"长度={len(stored)}, 不回显)"
+                )
             return normalize_cookie(stored)
         raw = (self.cfg.get("douyin_cookie", "").strip()
                or self.cfg.get("douyin_live_cookie", "").strip())
@@ -284,6 +315,112 @@ class Main(Star):
         logger.warning(
             f"检测到长时间未成功推送({idle_secs} 秒), 进入静默模式 {silent_secs} 秒。"
         )
+
+    # ==================== Cookie 到期提醒 ====================
+
+    def cookie_status(self, now: Optional[float] = None) -> dict:
+        """当前生效的抖音 Cookie 状态（供提醒、/dy_status、WebUI 面板使用）。"""
+        cookie = self._resolve_douyin_cookie(log=False)
+        login_required = bool(getattr(self.amagi, "douyin_login_required", False))
+        status = build_cookie_status(cookie, login_required=login_required, now=now)
+        try:
+            stored = self.credentials.get_cookie()
+            status["source"] = "credential" if stored else "config"
+            status["nickname"] = self.credentials.nickname() if stored else ""
+            status["saved_at"] = self.credentials.saved_at() if stored else 0
+        except Exception:  # noqa: BLE001
+            status["source"] = "unknown"
+            status["nickname"] = ""
+            status["saved_at"] = 0
+        status["login_required_at"] = float(
+            getattr(self.amagi, "douyin_login_required_at", 0) or 0
+        )
+        return status
+
+    def _cookie_notify_targets(self) -> list:
+        """提醒发送目标：配置指定 > 上次扫码登录的会话 > 所有订阅会话。"""
+        targets: list = []
+
+        def add(umo):
+            umo = str(umo or "").strip()
+            if umo and umo not in targets:
+                targets.append(umo)
+
+        if self.cookie_notify_umo:
+            add(self.cookie_notify_umo)
+        try:
+            add(self._reminder.remind_umo())
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            for umo in self.data_manager.get_all_subscriptions().keys():
+                add(umo)
+        except Exception:  # noqa: BLE001
+            pass
+        return targets
+
+    @staticmethod
+    def _cookie_notify_text(status: dict, stage: str) -> str:
+        expires = int(status.get("expires_at") or 0)
+        expires_text = (
+            time.strftime("%Y-%m-%d %H:%M", time.localtime(expires))
+            if expires else "未知"
+        )
+        days = status.get("days_left")
+        if stage == "missing":
+            head = "⚠️ 抖音 Cookie 未配置，抖音推送无法工作。"
+        elif stage == "login_required":
+            head = "⚠️ 抖音登录已失效（接口提示需要重新登录），抖音推送会继续漏。"
+        elif stage == "expired":
+            head = f"⚠️ 抖音 Cookie 已过期（{expires_text}），抖音推送已停止。"
+        else:
+            head = (
+                f"⏰ 抖音 Cookie 将在 {expires_text} 过期"
+                f"（还剩 {days} 天），到期后抖音推送会失效。"
+            )
+        return "\n".join([
+            head,
+            "👉 续期：AstrBot WebUI → 插件 → 抖音推送 → 打开「抖音登录」页面扫码；",
+            "   也可以在页面里「手动粘贴 Cookie」，或发 /dy_login。",
+        ])
+
+    async def _check_cookie_notify(self) -> None:
+        status = self.cookie_status()
+        cookie = self._resolve_douyin_cookie(log=False)
+        stage = self._reminder.choose_stage(
+            status, cookie, self.cookie_notify_warn_days
+        )
+        if not stage:
+            return
+        targets = self._cookie_notify_targets()
+        if not targets:
+            logger.info(f"抖音 Cookie 提醒({stage})：没有可通知的会话")
+            return
+        text = self._cookie_notify_text(status, stage)
+        sent = False
+        for umo in targets:
+            try:
+                if await self._send_to(umo, MessageChain().message(text)):
+                    sent = True
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"发送 Cookie 提醒失败 ({umo}): {e}")
+        if sent:
+            self._reminder.mark(status, cookie, stage)
+            logger.info(
+                f"已发送抖音 Cookie 到期提醒 (stage={stage}, 目标 {len(targets)} 个会话)"
+            )
+
+    async def _cookie_monitor_loop(self) -> None:
+        await asyncio.sleep(20)
+        while True:
+            try:
+                if self.cookie_notify_enabled:
+                    await self._check_cookie_notify()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"Cookie 到期提醒检查异常: {e}")
+            await asyncio.sleep(self.cookie_notify_interval)
 
     # ==================== amagi 桥接 ====================
 
@@ -1040,6 +1177,10 @@ class Main(Star):
         # 重新读取凭据 (扫码保存的 / 配置里的; 兼容 AstrBot 运行期改配置)
         cookie = self._resolve_douyin_cookie()
         self.amagi.set_cookie(cookie)
+        try:
+            self.amagi.reset_douyin_login_hint()
+        except Exception:  # noqa: BLE001
+            pass
         # B 站凭据(附属功能): 配置里的优先, 否则重新尝试借用 bilibili 插件的凭据
         self.enable_bilibili = bool(self.cfg.get("enable_bilibili", False))
         self.amagi.set_bilibili_cookie(self._resolve_bilibili_cookie())
@@ -1112,6 +1253,15 @@ class Main(Star):
         client = DouyinQrLoginClient(timeout_secs=timeout_secs)
         max_resends = 10
         try:
+            try:
+                self._reminder.set_remind_umo(umo)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                # 扫码期间暂停订阅检查/推送，给无头浏览器让出 CPU
+                self.listener.pause(timeout_secs + 180)
+            except Exception:  # noqa: BLE001
+                pass
             qr = await client.start()
             await self._send_to(umo, MessageChain()
                                 .message(
@@ -1184,6 +1334,10 @@ class Main(Star):
             self._log_login_events(client, "异常")
             await self._send_to(umo, MessageChain().message(f"❌ 扫码登录异常: {e}"))
         finally:
+            try:
+                self.listener.resume()
+            except Exception:  # noqa: BLE001
+                pass
             # 被取消时也要尽量把浏览器收掉（shield 保证清理协程不会被同一次取消打断）
             try:
                 await asyncio.shield(client.close())
@@ -1213,21 +1367,24 @@ class Main(Star):
             logger.error(f"主动发送消息失败: {e}")
             return False
 
-    async def _finish_dy_login(self, umo: str, cookie: str) -> None:
-        """扫码成功后: 落盘凭据 → 重启桥接 → 真机验证一次 → 汇报。"""
+    async def _complete_dy_login(self, cookie: str, source: str = "qr_login") -> dict:
+        """保存凭据 → 重启桥接 → 真机验证一次（QQ 扫码与 WebUI 登录面板共用）。"""
         try:
-            self.credentials.save_cookie(cookie, source="qr_login")
+            self.credentials.save_cookie(cookie, source=source)
         except Exception as e:  # noqa: BLE001
-            logger.error(f"保存扫码凭据失败: {e}")
-            await self._send_to(umo, MessageChain().message(f"⚠️ 扫码成功，但保存凭据失败: {e}"))
-            return
+            logger.error(f"保存抖音凭据失败: {e}")
+            return {"ok": False, "error": f"保存凭据失败: {e}"}
 
         self.amagi.set_cookie(cookie)
+        try:
+            self.amagi.reset_douyin_login_hint()
+        except Exception:  # noqa: BLE001
+            pass
         bridge_ok = False
         try:
             bridge_ok = await self.amagi.restart()
         except Exception as e:  # noqa: BLE001
-            logger.error(f"扫码后重启桥接失败: {e}")
+            logger.error(f"登录后重启桥接失败: {e}")
 
         # 真机验证: 用任一抖音订阅的 sec_uid 探一次, 顺便把昵称补进凭据文件
         nickname, verified = "", ""
@@ -1239,21 +1396,41 @@ class Main(Star):
                     nickname = str((profile.get("user") or {}).get("nickname") or "")
                     if nickname:
                         try:
-                            self.credentials.save_cookie(cookie, source="qr_login", nickname=nickname)
+                            self.credentials.save_cookie(cookie, source=source, nickname=nickname)
                         except Exception:  # noqa: BLE001
                             pass
                     works = await get_user_works(self.amagi, sec_uid)
                     verified = f"取到 {len(works or [])} 条作品"
         except Exception as e:  # noqa: BLE001
-            logger.warning(f"扫码后验证接口失败: {e}")
+            logger.warning(f"登录后验证接口失败: {e}")
+
+        return {
+            "ok": True,
+            "bridge_ok": bool(bridge_ok),
+            "nickname": nickname,
+            "verified": verified,
+            "error": "",
+        }
+
+    async def _finish_dy_login(self, umo: str, cookie: str) -> None:
+        """扫码成功后: 落盘凭据 → 重启桥接 → 真机验证一次 → 汇报。"""
+        info = await self._complete_dy_login(cookie, source="qr_login")
+        if not info.get("ok"):
+            await self._send_to(
+                umo,
+                MessageChain().message(f"⚠️ 扫码成功，但{info.get('error') or '保存凭据失败'}"),
+            )
+            return
 
         lines = ["✅ 抖音扫码登录成功！"]
-        if nickname:
-            lines.append(f"👤 账号: {nickname}")
+        if info.get("nickname"):
+            lines.append(f"👤 账号: {info['nickname']}")
         lines.append("🔐 凭据已保存到插件数据目录（0600，改配置/升级插件都不会丢）")
-        lines.append(f"🔄 桥接: {'已重启并就绪' if bridge_ok else '重启失败，请执行 /dy_bridge_restart'}")
-        if verified:
-            lines.append(f"🧪 接口验证: {verified}")
+        lines.append(
+            f"🔄 桥接: {'已重启并就绪' if info.get('bridge_ok') else '重启失败，请执行 /dy_bridge_restart'}"
+        )
+        if info.get("verified"):
+            lines.append(f"🧪 接口验证: {info['verified']}")
         await self._send_to(umo, MessageChain().message("\n".join(lines)))
 
     def _first_douyin_sec_uid(self) -> str:
@@ -1330,6 +1507,21 @@ class Main(Star):
             cred_line = "❌ 无（管理员可发送 /dy_login 扫码登录）"
         _ = cred_source
 
+        cs = self.cookie_status()
+        cs_exp = (
+            time.strftime("%Y-%m-%d %H:%M", time.localtime(cs["expires_at"]))
+            if cs.get("expires_at") else "未知"
+        )
+        cs_days = cs.get("days_left")
+        cs_days_text = f"{cs_days:.1f} 天" if cs_days is not None else "未知"
+        cs_stage = {
+            "ok": "🟢 正常",
+            "warning": "🟡 即将过期",
+            "expired": "🔴 已过期",
+            "login_required": "🔴 已失效(需登录)",
+            "missing": "🔴 未配置",
+        }.get(cs.get("stage"), str(cs.get("stage")))
+
         msg = (
             f"📊 插件运行状态\n"
             f"{'=' * 20}\n"
@@ -1348,6 +1540,7 @@ class Main(Star):
             f"{'=' * 20}\n"
             f"Cookie: {cookie_ok}\n"
             f"凭据来源: {cred_line}\n"
+            f"抖音Cookie到期: {cs_exp}（剩 {cs_days_text}，{cs_stage}）\n"
             f"扫码登录: {'🔄 进行中' if self._login_busy() else '输入 /dy_login 可用'}\n"
             f"轮询间隔: {self.cfg.get('poll_interval', 60)}秒\n"
             f"直播监控: {'🟢 开启' if self.cfg.get('enable_live_monitor', True) else '🔴 关闭'}\n"
@@ -1383,6 +1576,17 @@ class Main(Star):
                 await self._listener_task
             except (asyncio.CancelledError, Exception):
                 pass
+        if getattr(self, "_cookie_task", None) and not self._cookie_task.done():
+            self._cookie_task.cancel()
+            try:
+                await self._cookie_task
+            except (asyncio.CancelledError, Exception):  # noqa: B014
+                pass
+        if getattr(self, "_web_console", None):
+            try:
+                await self._web_console.close()
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"关闭 WebUI 登录会话出错: {e}")
         if hasattr(self, 'listener'):
             await self.listener.stop()
         # 取消所有排队中的延迟推送(重启后不会再补发)

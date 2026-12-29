@@ -1,0 +1,407 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>抖音登录 - 抖音推送</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #f5f6f8;
+        --card: #ffffff;
+        --text: #1f2328;
+        --muted: #656d76;
+        --border: #d0d7de;
+        --accent: #2563eb;
+        --accent-text: #ffffff;
+        --ok: #16a34a;
+        --warn: #d97706;
+        --bad: #dc2626;
+        --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      }
+      html[data-theme="dark"] {
+        --bg: #0f1115;
+        --card: #171a21;
+        --text: #e6e8eb;
+        --muted: #9aa4b2;
+        --border: #2a2f3a;
+        --accent: #3b82f6;
+        --accent-text: #ffffff;
+        --ok: #22c55e;
+        --warn: #f59e0b;
+        --bad: #ef4444;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        padding: 18px;
+        background: var(--bg);
+        color: var(--text);
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+        font-size: 14px;
+        line-height: 1.6;
+      }
+      main { max-width: 760px; margin: 0 auto; display: grid; gap: 14px; }
+      header h1 { margin: 0 0 4px; font-size: 20px; }
+      header p { margin: 0; color: var(--muted); }
+      .card {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 14px 16px;
+      }
+      .card h2 { margin: 0 0 10px; font-size: 15px; }
+      .badge {
+        display: inline-block;
+        padding: 2px 9px;
+        border-radius: 999px;
+        font-size: 12px;
+        font-weight: 600;
+        color: #fff;
+        background: var(--muted);
+      }
+      .badge.ok { background: var(--ok); }
+      .badge.warning { background: var(--warn); }
+      .badge.bad { background: var(--bad); }
+      table.status { width: 100%; border-collapse: collapse; }
+      table.status th, table.status td { padding: 5px 4px; text-align: left; vertical-align: top; }
+      table.status th { width: 112px; color: var(--muted); font-weight: 500; }
+      .row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+      button {
+        appearance: none;
+        border: 1px solid transparent;
+        border-radius: 7px;
+        padding: 7px 14px;
+        font-size: 14px;
+        cursor: pointer;
+        background: var(--accent);
+        color: var(--accent-text);
+      }
+      button.secondary { background: transparent; color: var(--text); border-color: var(--border); }
+      button:disabled { opacity: .55; cursor: not-allowed; }
+      #qr-wrap { margin-top: 12px; display: none; text-align: center; }
+      #qr-wrap img {
+        width: 280px;
+        max-width: 100%;
+        height: auto;
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        background: #fff;
+        padding: 6px;
+      }
+      .hint { color: var(--muted); font-size: 12.5px; margin-top: 8px; }
+      .msg { margin-top: 8px; min-height: 22px; word-break: break-all; }
+      .msg.error { color: var(--bad); }
+      .msg.success { color: var(--ok); }
+      .msg.warn { color: var(--warn); }
+      textarea {
+        width: 100%;
+        min-height: 96px;
+        resize: vertical;
+        font-family: var(--mono);
+        font-size: 12px;
+        padding: 8px;
+        border-radius: 7px;
+        border: 1px solid var(--border);
+        background: transparent;
+        color: var(--text);
+      }
+      #bridge-error {
+        display: none;
+        padding: 12px 14px;
+        border-radius: 10px;
+        background: #fee2e2;
+        color: #991b1b;
+      }
+      html[data-theme="dark"] #bridge-error { background: #3b1515; color: #fca5a5; }
+      a { color: var(--accent); }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div id="bridge-error">未检测到 AstrBot 插件页桥接：请从 AstrBot 管理面板的「插件」页面打开本页。</div>
+      <header>
+        <h1>抖音登录</h1>
+        <p>扫码刷新抖音 Cookie，或手动粘贴 Cookie。Cookie 到期前机器人会主动提醒。</p>
+      </header>
+
+      <section class="card">
+        <h2>当前 Cookie 状态 <span id="stage-badge" class="badge">加载中</span></h2>
+        <table class="status">
+          <tr><th>图片来源</th><td id="fn-source">-</td></tr>
+          <tr><th>签发时间</th><td id="fn-issued">-</td></tr>
+          <tr><th>到期时间</th><td id="fn-expires">-</td></tr>
+          <tr><th>剩余</th><td id="fn-days">-</td></tr>
+          <tr><th>接口登录态</th><td id="fn-login">-</td></tr>
+        </table>
+        <div id="status-hint" class="hint"></div>
+        <div class="row" style="margin-top: 10px">
+          <button class="secondary" id="btn-refresh" type="button">刷新状态</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>扫码登录（自动获取 Cookie）</h2>
+        <div class="row">
+          <button id="btn-start" type="button">开始扫码登录</button>
+          <button class="secondary" id="btn-cancel" type="button" style="display: none">取消</button>
+        </div>
+        <div id="login-msg" class="msg"></div>
+        <div id="qr-wrap">
+          <img id="qr-img" alt="抖音登录二维码" />
+          <div class="hint">请用抖音 App 扫一扫；二维码约 1 分钟自动更换，这里会自动刷新。</div>
+        </div>
+        <div class="hint">
+          注意：若抖音弹出「二次安全验证」，它只会出现在机器人后台浏览器里，手机上无法完成；此时请改用下面的「手动粘贴 Cookie」。
+          打开登录页可能需要 1~3 分钟（服务器较慢时），期间页面偶尔会提示等待服务器响应，请耐心等待。
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>手动粘贴 Cookie</h2>
+        <div class="hint">
+          在电脑 Chrome/Edge 登录 douyin.com 后按 F12 → Network → 任选一个 douyin.com 请求 → Request Headers 里整段复制 <code>Cookie:</code> 的值粘贴到下面。
+          建议使用已关注「又千」的抖音账号（部分作品仅粉丝可见）。
+        </div>
+        <textarea id="cookie-input" placeholder="sessionid=...; ..."></textarea>
+        <div class="row" style="margin-top: 10px">
+          <button id="btn-save" type="button">保存并生效</button>
+        </div>
+        <div id="save-msg" class="msg"></div>
+      </section>
+    </main>
+
+    <script>
+      (() => {
+        "use strict";
+        const bridge = window.AstrBotPluginPage;
+        const $ = (id) => document.getElementById(id);
+        if (!bridge) {
+          $("bridge-error").style.display = "block";
+          return;
+        }
+
+        let qrVersion = 0;
+        let pollTimer = null;
+        let active = false;   // 是否认为扫码登录仍在进行（决定是否继续轮询）
+        let qrShown = false;
+
+        function unwrap(response) {
+          let body = response;
+          if (body && body.data && body.data.status !== undefined && body.status === undefined) {
+            body = body.data;
+          }
+          if (body && body.status === "ok") return body.data || {};
+          if (body && body.status === "error") throw new Error(body.message || "请求失败");
+          if (body && body.success === false) throw new Error(body.message || body.error || "请求失败");
+          return body || {};
+        }
+
+        async function apiGet(path, params) {
+          await bridge.ready();
+          const res = await bridge.apiGet("page/" + path, params || {});
+          return unwrap(res);
+        }
+
+        async function apiPost(path, body) {
+          await bridge.ready();
+          const res = await bridge.apiPost("page/" + path, body || {});
+          return unwrap(res);
+        }
+
+        function fmtTime(ts) {
+          if (!ts) return "未知";
+          const d = new Date(ts * 1000);
+          const p = (n) => String(n).padStart(2, "0");
+          return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+        }
+
+        const STAGE_TEXT = {
+          missing: ["未配置", "bad"],
+          expired: ["已过期", "bad"],
+          login_required: ["接口提示需重新登录", "bad"],
+          warning: ["即将过期", "warning"],
+          ok: ["正常", "ok"],
+        };
+
+        function renderCookie(cookie) {
+          cookie = cookie || {};
+          const stage = cookie.stage || "ok";
+          const [label, cls] = STAGE_TEXT[stage] || [stage, ""];
+          const badge = $("stage-badge");
+          badge.textContent = label;
+          badge.className = "badge " + cls;
+
+          const source = cookie.source === "credential" ? "扫码/手动保存的凭据" : (cookie.source === "config" ? "插件配置 douyin_cookie" : "未知");
+          $("fn-source").textContent = source + (cookie.nickname ? "（" + cookie.nickname + "）" : "");
+          $("fn-issued").textContent = fmtTime(cookie.issued_at);
+          $("fn-expires").textContent = fmtTime(cookie.expires_at);
+          $("fn-days").textContent = cookie.days_left === null || cookie.days_left === undefined ? "未知" : cookie.days_left + " 天";
+          $("fn-login").textContent = cookie.login_required ? "抖音接口提示未登录/登录失效" : "正常";
+
+          let hint = "";
+          if (stage === "expired") hint = "Cookie 已过期，抖音推送会暂停。请重新扫码或粘贴 Cookie。";
+          else if (stage === "login_required") hint = "接口明确提示需要重新登录（可能比 60 天到期更早失效）。请重新扫码或粘贴 Cookie。";
+          else if (stage === "warning") hint = "Cookie 快到期了，建议现在就刷新，避免过期漏推送。";
+          else if (stage === "missing") hint = "还没有可用的抖音 Cookie。";
+          $("status-hint").textContent = hint;
+        }
+
+        function renderLogin(login) {
+          login = login || {};
+          const running = !!login.running;
+          const startBtn = $("btn-start");
+          const cancelBtn = $("btn-cancel");
+          const msg = $("login-msg");
+          const wrap = $("qr-wrap");
+
+          startBtn.disabled = running;
+          startBtn.textContent = running ? "登录进行中…" : "开始扫码登录";
+          cancelBtn.style.display = running ? "" : "none";
+
+          msg.textContent = login.message || "";
+          msg.className = "msg" + (login.second_verification ? " warn" : "");
+
+          if (login.qr_data_url) {
+            $("qr-img").src = login.qr_data_url;
+            qrShown = true;
+          }
+          if (!running) {
+            qrShown = false;
+            wrap.style.display = "none";
+          } else if (qrShown) {
+            wrap.style.display = "block";
+          } else {
+            wrap.style.display = "none";
+          }
+        }
+
+        function stopPolling() {
+          active = false;
+          if (pollTimer) {
+            clearTimeout(pollTimer);
+            pollTimer = null;
+          }
+        }
+
+        function schedulePoll(delay) {
+          if (!active) return;
+          if (pollTimer) clearTimeout(pollTimer);
+          pollTimer = setTimeout(pollOnce, delay);
+        }
+
+        async function pollOnce() {
+          if (!active) return;
+          try {
+            const data = await apiPost("login/poll", { since_version: qrVersion });
+            const login = data.login || {};
+            if (login.qr_version) qrVersion = login.qr_version;
+            renderLogin(login);
+            if (login.running) {
+              schedulePoll(1200);
+            } else {
+              active = false;
+              await refreshStatus();
+            }
+          } catch (e) {
+            // 扫码开始时服务器可能卡顿，不放弃，稍后重试
+            $("login-msg").textContent = "等待服务器响应中…（" + (e && e.message ? e.message : e) + "）";
+            $("login-msg").className = "msg warn";
+            schedulePoll(2500);
+          }
+        }
+
+        async function refreshStatus() {
+          try {
+            const data = await apiGet("status");
+            renderCookie(data.cookie);
+            const login = data.login || {};
+            renderLogin(login);
+            if (login.running) {
+              active = true;
+              schedulePoll(300);
+            }
+            return data;
+          } catch (e) {
+            $("status-hint").textContent = "读取状态失败: " + (e && e.message ? e.message : e);
+          }
+        }
+
+        async function startLogin() {
+          stopPolling();
+          qrShown = false;
+          $("login-msg").className = "msg";
+          $("btn-start").disabled = true;
+          $("btn-start").textContent = "正在启动…";
+          $("qr-wrap").style.display = "none";
+          $("qr-img").removeAttribute("src");
+          active = true;
+          try {
+            const data = await apiPost("login/start", { timeout_secs: 180 });
+            renderLogin(data.login);
+            schedulePoll(300);
+          } catch (e) {
+            active = false;
+            $("btn-start").disabled = false;
+            $("btn-start").textContent = "开始扫码登录";
+            $("login-msg").textContent = "启动失败: " + (e && e.message ? e.message : e);
+            $("login-msg").className = "msg error";
+          }
+        }
+
+        async function cancelLogin() {
+          stopPolling();
+          try {
+            const data = await apiPost("login/cancel", {});
+            renderLogin(data.login);
+            await refreshStatus();
+          } catch (e) {
+            $("login-msg").textContent = "取消失败: " + (e && e.message ? e.message : e);
+          }
+        }
+
+        async function saveCookie() {
+          const cookie = $("cookie-input").value.trim();
+          if (!cookie) {
+            $("save-msg").textContent = "请先粘贴 Cookie";
+            $("save-msg").className = "msg error";
+            return;
+          }
+          const btn = $("btn-save");
+          btn.disabled = true;
+          $("save-msg").textContent = "正在保存并重启桥接…";
+          $("save-msg").className = "msg";
+          try {
+            const data = await apiPost("cookie/save", { cookie });
+            $("save-msg").textContent = data.message || "已保存";
+            $("save-msg").className = "msg success";
+            $("cookie-input").value = "";
+            await refreshStatus();
+          } catch (e) {
+            $("save-msg").textContent = "保存失败: " + (e && e.message ? e.message : e);
+            $("save-msg").className = "msg error";
+          } finally {
+            btn.disabled = false;
+          }
+        }
+
+        $("btn-refresh").addEventListener("click", refreshStatus);
+        $("btn-start").addEventListener("click", startLogin);
+        $("btn-cancel").addEventListener("click", cancelLogin);
+        $("btn-save").addEventListener("click", saveCookie);
+
+        (async () => {
+          try {
+            await bridge.ready();
+          } catch (e) {
+            $("bridge-error").style.display = "block";
+            return;
+          }
+          await refreshStatus();
+        })();
+
+        window.addEventListener("beforeunload", stopPolling);
+      })();
+    </script>
+  </body>
+</html>

@@ -151,5 +151,28 @@
         "description": "B站凭据（附属功能）：留空时会自动借用 bilibili 插件已保存的凭据；也可手动填 SESSDATA=xxx; bili_jct=xxx; buvid3=xxx",
         "type": "string",
         "default": ""
+    },
+    "cookie_notify": {
+        "description": "抖音 Cookie 主动提醒：到期前（默认提前 7/3/1 天）或检测到已失效时，主动发消息提醒管理员重新登录",
+        "type": "bool",
+        "default": true
+    },
+    "cookie_notify_warn_days": {
+        "description": "提前多少天开始提醒 Cookie 即将过期（会同时在剩余 3 天、1 天时各提醒一次）",
+        "type": "int",
+        "default": 7,
+        "minimum": 1,
+        "maximum": 30
+    },
+    "cookie_notify_interval_secs": {
+        "description": "检查 Cookie 有效期的间隔（秒），默认 1800 秒（30 分钟）",
+        "type": "int",
+        "default": 1800,
+        "minimum": 300
+    },
+    "cookie_notify_umo": {
+        "description": "Cookie 提醒发往哪个会话（unified_msg_origin，例如 qian:FriendMessage:2892632834）；留空时自动发给所有有订阅的会话",
+        "type": "string",
+        "default": ""
     }
 }

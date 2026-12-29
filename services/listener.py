@@ -105,6 +105,8 @@ class DouyinListener:
         self._bili_video_task: Optional[asyncio.Task] = None
         self._bili_dynamic_task: Optional[asyncio.Task] = None
         self._bili_live_task: Optional[asyncio.Task] = None
+        # 扫码登录期间暂停订阅检查/推送，把有限 CPU 留给无头浏览器（小内存服务器很吃紧）
+        self._pause_until: float = 0.0
 
         # 运行状态 (供 /dy_status 诊断)
         self.last_video_scan_at: float = 0.0
@@ -117,6 +119,20 @@ class DouyinListener:
         # 各订阅项的连续失败次数: 上游偶发失败只 WARNING(下一轮会自动重试),
         # 连续 >=3 次才升级为 ERROR, 避免 1% 的抖动刷出满屏红色日志
         self._fail_streak: Dict[str, int] = {}
+
+    # ==================== 暂停/恢复 ====================
+
+    def pause(self, seconds: float) -> None:
+        """暂停订阅检查一段时间（扫码登录期间调用，避免抢 CPU）。"""
+        self._pause_until = max(self._pause_until, time.time() + max(0.0, float(seconds)))
+
+    def resume(self) -> None:
+        self._pause_until = 0.0
+
+    async def _wait_if_paused(self) -> None:
+        remaining = self._pause_until - time.time()
+        if remaining > 0:
+            await asyncio.sleep(remaining)
 
     # ==================== 失败/恢复日志 ====================
 
@@ -269,6 +285,7 @@ class DouyinListener:
         """视频监控循环"""
         while self._running:
             try:
+                await self._wait_if_paused()
                 all_subs = self.data_manager.get_all_subscriptions()
                 for sub_user, records in all_subs.items():
                     for record in records:
@@ -655,6 +672,7 @@ class DouyinListener:
         """直播监控循环"""
         while self._running:
             try:
+                await self._wait_if_paused()
                 all_subs = self.data_manager.get_all_subscriptions()
                 for sub_user, records in all_subs.items():
                     for record in records:
@@ -808,6 +826,7 @@ class DouyinListener:
         """B 站投稿监控循环"""
         while self._running:
             try:
+                await self._wait_if_paused()
                 all_subs = self.data_manager.get_all_subscriptions()
                 for sub_user, records in all_subs.items():
                     for record in records:
@@ -826,6 +845,7 @@ class DouyinListener:
         """B 站非视频动态监控循环 (图文/纯文字/专栏/转发)"""
         while self._running:
             try:
+                await self._wait_if_paused()
                 all_subs = self.data_manager.get_all_subscriptions()
                 for sub_user, records in all_subs.items():
                     for record in records:
@@ -844,6 +864,7 @@ class DouyinListener:
         """B 站直播监控循环"""
         while self._running:
             try:
+                await self._wait_if_paused()
                 all_subs = self.data_manager.get_all_subscriptions()
                 for sub_user, records in all_subs.items():
                     for record in records:
